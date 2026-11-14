@@ -499,6 +499,27 @@ function dbToEvidenceItem(row: any): EvidenceItem {
   };
 }
 
+// Signed URLs are cached per storage path so repeated data loads reuse the same URL.
+// A new signed URL on every load defeats the browser cache and re-downloads every
+// evidence file each time (this caused the Supabase egress overage).
+const SIGNED_URL_TTL_SECONDS = 3600;
+const SIGNED_URL_REUSE_MS = 50 * 60 * 1000; // reuse for 50 min, then re-sign before the 60 min expiry
+const signedUrlCache = new Map<string, { url: string; signedAt: number }>();
+
+function getCachedSignedUrl(path: string): string | undefined {
+  const cached = signedUrlCache.get(path);
+  if (!cached) return undefined;
+  if (Date.now() - cached.signedAt > SIGNED_URL_REUSE_MS) {
+    signedUrlCache.delete(path);
+    return undefined;
+  }
+  return cached.url;
+}
+
+function cacheSignedUrl(path: string, url: string): void {
+  signedUrlCache.set(path, { url, signedAt: Date.now() });
+}
+
 export async function syncFetchEvidenceItems(investigationId?: string): Promise<EvidenceItem[] | null> {
   const client = getSupabaseClient();
   const user = await getAuthUser();
@@ -532,10 +553,16 @@ export async function syncFetchEvidenceItems(investigationId?: string): Promise<
       .map((row) => row.storage_path)
       .filter((storagePath): storagePath is string => typeof storagePath === 'string' && storagePath.length > 0);
     const signedUrlsByPath = new Map<string, string>();
+    const pathsToSign: string[] = [];
+    for (const storagePath of new Set(storagePaths)) {
+      const cachedUrl = getCachedSignedUrl(storagePath);
+      if (cachedUrl) signedUrlsByPath.set(storagePath, cachedUrl);
+      else pathsToSign.push(storagePath);
+    }
     const signedUrlBatchSize = 100;
-    for (let index = 0; index < storagePaths.length; index += signedUrlBatchSize) {
-      const paths = storagePaths.slice(index, index + signedUrlBatchSize);
-      const { data, error } = await client.storage.from('evidence').createSignedUrls(paths, 3600);
+    for (let index = 0; index < pathsToSign.length; index += signedUrlBatchSize) {
+      const paths = pathsToSign.slice(index, index + signedUrlBatchSize);
+      const { data, error } = await client.storage.from('evidence').createSignedUrls(paths, SIGNED_URL_TTL_SECONDS);
       if (error) {
         console.error('[Sync] create evidence signed URLs:', error.message);
         continue;
@@ -543,6 +570,7 @@ export async function syncFetchEvidenceItems(investigationId?: string): Promise<
       for (const signedUrl of data || []) {
         if (signedUrl.path && signedUrl.signedUrl) {
           signedUrlsByPath.set(signedUrl.path, signedUrl.signedUrl);
+          cacheSignedUrl(signedUrl.path, signedUrl.signedUrl);
         } else if (signedUrl.error) {
           console.error(`[Sync] create evidence signed URL for ${signedUrl.path || 'unknown path'}:`, signedUrl.error);
         }
@@ -1454,13 +1482,17 @@ export async function getEvidenceSignedUrl(storagePath: string): Promise<string 
   const user = await getAuthUser();
   if (!client || !user || !storagePath) return null;
 
+  const cachedUrl = getCachedSignedUrl(storagePath);
+  if (cachedUrl) return cachedUrl;
+
   const { data, error } = await client.storage
     .from('evidence')
-    .createSignedUrl(storagePath, 3600); // 1-hour expiry
+    .createSignedUrl(storagePath, SIGNED_URL_TTL_SECONDS); // 1-hour expiry
 
   if (error) {
     console.error('[Sync] signed URL:', error.message);
     return null;
   }
+  if (data?.signedUrl) cacheSignedUrl(storagePath, data.signedUrl);
   return data?.signedUrl || null;
 }

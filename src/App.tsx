@@ -197,6 +197,9 @@ export default function App() {
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
   const [certificates, setCertificates] = useState<EvidenceCertificate[]>([]);
   const supabaseLoadInFlightRef = useRef<Promise<void> | null>(null);
+  // Timestamp of the last full Supabase load. Auth events (e.g. SIGNED_IN, which supabase-js
+  // re-emits on tab focus) must not trigger a full reload more than once a minute.
+  const lastSupabaseLoadAtRef = useRef(0);
   const hasDemoData = false;
 
   const refreshAuthenticatedProfile = useCallback(async () => {
@@ -304,6 +307,7 @@ export default function App() {
           void applySession(session.user.id, revision);
         });
       } else if (event === 'SIGNED_OUT') {
+        lastSupabaseLoadAtRef.current = 0; // let the next user's sign-in load immediately
         setIsAdministratorVerified(false);
         setIsAuthProfileLoaded(true);
         refreshState();
@@ -355,6 +359,8 @@ export default function App() {
   // Load all data from Supabase when authenticated
   const loadFromSupabase = async () => {
     if (supabaseLoadInFlightRef.current) return supabaseLoadInFlightRef.current;
+    if (Date.now() - lastSupabaseLoadAtRef.current < 60_000) return;
+    lastSupabaseLoadAtRef.current = Date.now();
     const loadPromise = (async () => {
       const [remoteInvs, remoteEvs, remoteFindings, remoteProvenance, remoteLogs] =
         await Promise.all([
