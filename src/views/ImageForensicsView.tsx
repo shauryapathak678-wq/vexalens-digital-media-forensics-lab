@@ -72,6 +72,14 @@ export const ImageForensicsView: React.FC<ImageForensicsViewProps> = ({
   const ageImgRef = useRef<HTMLImageElement>(null);
   const ageCanvasRef = useRef<HTMLCanvasElement>(null);
 
+  // Allow only ONE signed-URL refresh per evidence item when <img> fails to load. Without this,
+  // a file that cannot be displayed re-requests a fresh signed URL and re-downloads on every
+  // error event, in an endless loop that burned through the Supabase egress quota.
+  const signedUrlRetryItemIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    signedUrlRetryItemIdRef.current = null;
+  }, [activeItem?.id]);
+
   // ── Image Source Resolution with Multi-tier Fallback ───────────────────
   useEffect(() => {
     if (!activeItem) {
@@ -228,7 +236,12 @@ export const ImageForensicsView: React.FC<ImageForensicsViewProps> = ({
   ]);
 
   const handleImageLoadError = async () => {    // If previewUrl failed in <img>, try fresh signed URL or thumbnailUrl
-    if (activeItem?.storageUrl && displayImageUrl !== activeItem.storageUrl) {
+    if (
+      activeItem?.storageUrl &&
+      displayImageUrl !== activeItem.storageUrl &&
+      signedUrlRetryItemIdRef.current !== activeItem.id
+    ) {
+      signedUrlRetryItemIdRef.current = activeItem.id;
       try {
         const freshSignedUrl = await getEvidenceSignedUrl(activeItem.storageUrl);
         if (freshSignedUrl && freshSignedUrl !== displayImageUrl) {

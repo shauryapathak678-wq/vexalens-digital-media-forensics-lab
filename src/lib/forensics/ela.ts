@@ -664,6 +664,73 @@ export function estimateJpegQuality(bytes: ArrayBuffer): number | undefined {
   return qualityEstimates.length ? Math.round(qualityEstimates.reduce((sum, quality) => sum + quality, 0) / qualityEstimates.length) : undefined;
 }
 
+// ---------------------------------------------------------------------------
+// Shared cache for remote (http/https) image downloads.
+//
+// One ELA run needs the same remote image up to three times (raster load, source
+// bytes for metadata, and the AI-origin audit), and every slider change re-runs
+// ELA. Without a cache each of those is a full download from Supabase Storage,
+// which is what exhausted the project's egress quota. Downloads are shared and
+// reused for the life of the page; failures are never cached.
+// ---------------------------------------------------------------------------
+const remoteBlobCache = new Map<string, Promise<Blob>>();
+const REMOTE_BLOB_CACHE_MAX_ENTRIES = 8;
+
+function remoteBlobCacheKey(url: string): string {
+  // Supabase signed URLs carry a changing ?token=; the object path identifies the file.
+  try {
+    const parsed = new URL(url);
+    if (parsed.pathname.includes('/storage/v1/object/sign/')) return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    // Not an absolute URL; fall through and key by the raw string.
+  }
+  return url;
+}
+
+function fetchRemoteBlobCached(url: string): Promise<Blob> {
+  const key = remoteBlobCacheKey(url);
+  const existing = remoteBlobCache.get(key);
+  if (existing) {
+    // Re-insert so the most recently used entry is evicted last.
+    remoteBlobCache.delete(key);
+    remoteBlobCache.set(key, existing);
+    return existing;
+  }
+
+  const pending = fetch(url).then((response) => {
+    if (!response.ok) throw new Error(`Image source could not be read (HTTP ${response.status}).`);
+    return response.blob();
+  });
+  remoteBlobCache.set(key, pending);
+  pending.catch(() => {
+    if (remoteBlobCache.get(key) === pending) remoteBlobCache.delete(key);
+  });
+
+  while (remoteBlobCache.size > REMOTE_BLOB_CACHE_MAX_ENTRIES) {
+    const oldest = remoteBlobCache.keys().next().value;
+    if (oldest === undefined) break;
+    remoteBlobCache.delete(oldest);
+  }
+  return pending;
+}
+
+/** Rejects if the promise does not settle in time. The underlying work is not cancelled. */
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
 async function loadSourceBytes(source?: File | Blob | ArrayBuffer | string): Promise<ArrayBuffer | undefined> {
   if (!source) return undefined;
   if (source instanceof ArrayBuffer) return source;
@@ -675,7 +742,11 @@ async function loadSourceBytes(source?: File | Blob | ArrayBuffer | string): Pro
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     return bytes.buffer;
   }
-  if (/^(https?:\/\/|blob:)/i.test(source)) {
+  if (/^https?:\/\//i.test(source)) {
+    const blob = await withTimeout(fetchRemoteBlobCached(source), 3000, 'Metadata source download timed out.');
+    return blob.arrayBuffer();
+  }
+  if (/^blob:/i.test(source)) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 3000);
     try {
@@ -725,7 +796,10 @@ export async function auditAIOriginMetadata(params: {
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
         arrayBuffer = bytes.buffer;
-      } else if (typeof fileOrBuffer === 'string' && /^(https?:\/\/|blob:)/i.test(fileOrBuffer)) {
+      } else if (typeof fileOrBuffer === 'string' && /^https?:\/\//i.test(fileOrBuffer)) {
+        const remoteBlob = await withTimeout(fetchRemoteBlobCached(fileOrBuffer), 3000, 'Metadata source download timed out.');
+        arrayBuffer = await remoteBlob.arrayBuffer();
+      } else if (typeof fileOrBuffer === 'string' && /^blob:/i.test(fileOrBuffer)) {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 3000);
         try {
@@ -901,12 +975,9 @@ export async function safelyLoadImage(src: string): Promise<{ img: HTMLImageElem
 
   if (/^https?:\/\//i.test(src)) {
     try {
-      const resp = await fetch(src);
-      if (resp.ok) {
-        const blob = await resp.blob();
-        loadSrc = URL.createObjectURL(blob);
-        objectUrlToRevoke = loadSrc;
-      }
+      const blob = await fetchRemoteBlobCached(src);
+      loadSrc = URL.createObjectURL(blob);
+      objectUrlToRevoke = loadSrc;
     } catch {
       loadSrc = src;
     }
