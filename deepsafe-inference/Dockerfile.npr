@@ -1,0 +1,48 @@
+FROM python:3.9-slim AS deepsafe-source
+
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN git init /opt/DeepSafe && \
+    git -C /opt/DeepSafe remote add origin https://github.com/siddharthksah/DeepSafe.git && \
+    git -C /opt/DeepSafe fetch --depth 1 origin 2285e8aaa30b2df0508d570172643d1cae40703f && \
+    git -C /opt/DeepSafe checkout --detach FETCH_HEAD
+
+FROM python:3.9-slim
+
+WORKDIR /app
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends git wget ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=deepsafe-source /opt/DeepSafe/sdk/ /app/sdk/
+RUN pip install --no-cache-dir /app/sdk/
+
+RUN pip install --no-cache-dir \
+    torch==2.0.1 \
+    torchvision==0.15.2 \
+    --index-url https://download.pytorch.org/whl/cpu
+
+COPY --from=deepsafe-source /opt/DeepSafe/models/image/npr_deepfakedetection/ /app/model/
+RUN pip install --no-cache-dir -r /app/model/requirements.txt
+
+WORKDIR /app/model
+
+RUN git clone https://github.com/chuangchuangtan/NPR-DeepfakeDetection.git npr_deepfakedetection && \
+    mkdir -p npr_deepfakedetection/weights && \
+    (wget -O npr_deepfakedetection/weights/NPR.pth \
+    https://huggingface.co/siddharthksah/DeepSafe-weights/resolve/main/npr_deepfakedetection/NPR.pth \
+    || wget -O npr_deepfakedetection/weights/NPR.pth \
+    https://github.com/chuangchuangtan/NPR-DeepfakeDetection/raw/main/model_epoch_last_3090.pth)
+
+RUN sed -i 's/PRELOAD_MODEL: "false"/PRELOAD_MODEL: "true"/; s/MODEL_TIMEOUT: "600"/MODEL_TIMEOUT: "0"/' /app/model/model.yaml
+
+ENV MODEL_PORT=5001 \
+    USE_GPU=false \
+    PRELOAD_MODEL=true \
+    MODEL_TIMEOUT=0
+
+EXPOSE 5001
+
+CMD ["deepsafe", "serve", "--manifest", "model.yaml"]
