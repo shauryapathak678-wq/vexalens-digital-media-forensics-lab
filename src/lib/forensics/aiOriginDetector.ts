@@ -288,7 +288,7 @@ export async function analyzeImageForAIOrigin(
     const recommendedNextSteps: string[] = [
       'Cross-examine against raw camera storage or original acquisition bitstream if accessible.',
       'Check EXIF MakerNotes and hardware sensor profiles in the Metadata Inspector.',
-      'Examine compression quantization tables in the ELA Laboratory to verify camera encoder consistency.',
+      'Examine compression quantization tables in Image Forensics to verify camera encoder consistency.',
     ];
 
     evidenceObservations.push(`Spectral energy ratio measured at ${spectralEnergyRatio.toFixed(2)}% across radial frequency bands.`);

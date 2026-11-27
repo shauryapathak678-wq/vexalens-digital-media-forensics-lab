@@ -1,6 +1,11 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { EvidenceItem, Investigation } from '@/types/forensics';
+import { getEvidenceSignedUrl } from '@/lib/supabase-sync';
+import { EvidenceGpsMap } from '@/components/forensics/EvidenceGpsMap';
+import { RoyalPageFrame } from '@/components/common/RoyalPageFrame';
 import {
+  ArrowLeft,
+  Archive,
   Search,
   Image as ImageIcon,
   Video,
@@ -12,7 +17,6 @@ import {
   HardDrive,
   Hash,
   Info,
-  ChevronDown,
 } from 'lucide-react';
 
 interface EvidenceRoomViewProps {
@@ -41,11 +45,11 @@ function MediaIcon({ type, color }: { type: string; color?: string }) {
 }
 
 const MEDIA_COLORS: Record<string, string> = {
-  image: '#62E5E8',
-  video: '#648CFF',
-  audio: '#F3BA60',
-  document: '#48D597',
-  other: '#A78BFA',
+  image: '#e2c47c',
+  video: '#a895d5',
+  audio: '#e9b875',
+  document: '#83c9a3',
+  other: '#b8a8dc',
 };
 
 export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
@@ -57,13 +61,30 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
   const [search, setSearch] = useState('');
   const [filterMedia, setFilterMedia] = useState<MediaFilter>('all');
   const [sortMode, setSortMode] = useState<SortMode>('newest');
+  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedImageUrl, setSelectedImageUrl] = useState<string | null>(null);
+  const imageRetryRef = useRef(false);
 
   const getCaseForEvidence = (ev: EvidenceItem): Investigation | undefined =>
     investigations.find(i => i.id === ev.investigationId);
 
+  const selectedFolder = selectedFolderId
+    ? investigations.find((investigation) => investigation.id === selectedFolderId)
+    : undefined;
+
+  const evidenceCountByCase = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of evidenceList) {
+      counts.set(item.investigationId, (counts.get(item.investigationId) || 0) + 1);
+    }
+    return counts;
+  }, [evidenceList]);
+
   const filtered = useMemo(() => {
-    let list = [...evidenceList];
+    let list = selectedFolder
+      ? evidenceList.filter((item) => item.investigationId === selectedFolder.id)
+      : [...evidenceList];
 
     if (search) {
       const q = search.toLowerCase();
@@ -96,10 +117,79 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
         break;
     }
     return list;
-  }, [evidenceList, search, filterMedia, sortMode]);
+  }, [evidenceList, selectedFolder, search, filterMedia, sortMode]);
 
-  const selectedEvidence = selectedId ? evidenceList.find(e => e.id === selectedId) : null;
+  const selectedEvidence = selectedId
+    ? evidenceList.find((item) => item.id === selectedId && (!selectedFolder || item.investigationId === selectedFolder.id))
+    : null;
   const selectedCase = selectedEvidence ? getCaseForEvidence(selectedEvidence) : undefined;
+  const selectedGps = selectedEvidence?.mediaType === 'image'
+    ? selectedEvidence.metadata?.gps
+    : undefined;
+  const gpsLatitude = selectedGps?.latitude;
+  const gpsLongitude = selectedGps?.longitude;
+  const hasGpsCoordinates = typeof gpsLatitude === 'number' &&
+    Number.isFinite(gpsLatitude) &&
+    typeof gpsLongitude === 'number' &&
+    Number.isFinite(gpsLongitude);
+  const isFolderEmpty = Boolean(selectedFolder && !evidenceCountByCase.get(selectedFolder.id));
+
+  const openFolder = (investigationId: string) => {
+    setSelectedId(null);
+    setSearch('');
+    setFilterMedia('all');
+    setSortMode('newest');
+    setSelectedFolderId(investigationId);
+  };
+
+  const closeFolder = () => {
+    setSelectedId(null);
+    setSelectedFolderId(null);
+  };
+
+  useEffect(() => {
+    let active = true;
+    imageRetryRef.current = false;
+    setSelectedImageUrl(selectedEvidence?.previewUrl || selectedEvidence?.thumbnailUrl || null);
+    if (
+      selectedEvidence?.mediaType === 'image' &&
+      !selectedEvidence.previewUrl &&
+      !selectedEvidence.thumbnailUrl &&
+      selectedEvidence.storageUrl
+    ) {
+      void getEvidenceSignedUrl(selectedEvidence.storageUrl)
+        .then((url) => {
+          if (active && url) setSelectedImageUrl(url);
+        })
+        .catch((error: unknown) => {
+          console.error('[EvidenceRoom] Could not resolve image preview URL:', error);
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, [selectedEvidence?.id, selectedEvidence?.previewUrl, selectedEvidence?.thumbnailUrl, selectedEvidence?.storageUrl]);
+
+  const handleSelectedImageError = async () => {
+    if (!selectedEvidence) return;
+    if (!imageRetryRef.current && selectedEvidence.storageUrl) {
+      imageRetryRef.current = true;
+      try {
+        const signedUrl = await getEvidenceSignedUrl(selectedEvidence.storageUrl);
+        if (signedUrl && signedUrl !== selectedImageUrl) {
+          setSelectedImageUrl(signedUrl);
+          return;
+        }
+      } catch (error) {
+        console.error('[EvidenceRoom] Could not refresh image preview URL:', error);
+      }
+    }
+    if (selectedEvidence.thumbnailUrl && selectedImageUrl !== selectedEvidence.thumbnailUrl) {
+      setSelectedImageUrl(selectedEvidence.thumbnailUrl);
+      return;
+    }
+    setSelectedImageUrl(null);
+  };
 
   const s = {
     card: {
@@ -121,7 +211,9 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
   };
 
   return (
+    <RoyalPageFrame variant="evidence">
     <div
+      className="royal-evidence-layout"
       style={{
         padding: '24px',
         maxWidth: 1200,
@@ -144,11 +236,86 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
           Evidence Room
         </h1>
         <p style={{ fontSize: 13, color: 'var(--vl-text-secondary)' }}>
-          {evidenceList.length} evidence item{evidenceList.length !== 1 ? 's' : ''} across {investigations.length} investigation{investigations.length !== 1 ? 's' : ''}
+          {selectedFolder
+            ? `${selectedFolder.caseNumber} · ${evidenceCountByCase.get(selectedFolder.id) || 0} evidence item${evidenceCountByCase.get(selectedFolder.id) === 1 ? '' : 's'}`
+            : `${investigations.length} case folder${investigations.length !== 1 ? 's' : ''} · ${evidenceList.length} evidence item${evidenceList.length !== 1 ? 's' : ''}`}
         </p>
       </div>
 
-      <div
+      {!selectedFolder ? (
+        investigations.length === 0 ? (
+          <div style={{ ...s.card, padding: '48px 20px', textAlign: 'center', color: 'var(--vl-text-dim)' }}>
+            <Archive style={{ width: 32, height: 32, margin: '0 auto 12px', opacity: 0.4 }} />
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 6 }}>No case folders yet</div>
+            <div style={{ fontSize: 12 }}>Register an investigation to create its evidence folder.</div>
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: 14 }}>
+            {investigations.map((investigation) => {
+              const evidenceCount = evidenceCountByCase.get(investigation.id) || 0;
+              return (
+                <button
+                  key={investigation.id}
+                  type="button"
+                  data-royal-tilt
+                  aria-label={`Open case folder ${investigation.caseNumber}`}
+                  onClick={() => openFolder(investigation.id)}
+                  style={{
+                    ...s.card,
+                    padding: 18,
+                    color: 'var(--vl-text-primary)',
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                    transition: 'border-color 0.15s, transform 0.15s',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 }}>
+                    <FolderOpen style={{ width: 20, height: 20, color: 'var(--vl-ice-cyan)' }} />
+                    <span style={{ ...s.label, marginBottom: 0 }}>Case Folder</span>
+                  </div>
+                  <div style={{ fontSize: 14, fontWeight: 700, fontFamily: 'var(--font-mono)', marginBottom: 4 }}>
+                    {investigation.caseNumber}
+                  </div>
+                  <div style={{ fontSize: 13, color: 'var(--vl-text-secondary)', minHeight: 36 }}>
+                    {investigation.title}
+                  </div>
+                  <div style={{ borderTop: '1px solid var(--vl-border)', marginTop: 14, paddingTop: 12, fontSize: 11, color: 'var(--vl-text-dim)' }}>
+                    {evidenceCount} evidence item{evidenceCount === 1 ? '' : 's'}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )
+      ) : (
+        <>
+          <div style={{ ...s.card, padding: '12px 16px', marginBottom: 16, display: 'flex', alignItems: 'center', gap: 12 }}>
+            <button
+              type="button"
+              onClick={closeFolder}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                border: '1px solid var(--vl-border)',
+                borderRadius: 8,
+                background: 'var(--vl-surface-elevated)',
+                color: 'var(--vl-text-secondary)',
+                padding: '7px 10px',
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <ArrowLeft style={{ width: 13, height: 13 }} />
+              Case folders
+            </button>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--vl-text-primary)' }}>{selectedFolder.title}</div>
+              <div style={{ fontSize: 10.5, color: 'var(--vl-text-dim)', fontFamily: 'var(--font-mono)' }}>{selectedFolder.caseNumber}</div>
+            </div>
+          </div>
+          <div
         style={{
           display: 'grid',
           gridTemplateColumns: selectedId ? 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))' : '1fr',
@@ -186,7 +353,7 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
               <input
                 id="evidence-room-search"
                 type="text"
-                placeholder="Search evidence, cases, IDs…"
+                placeholder="Search evidence in this case…"
                 value={search}
                 onChange={e => setSearch(e.target.value)}
                 style={{
@@ -261,10 +428,16 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
             >
               <Archive style={{ width: 32, height: 32, margin: '0 auto 12px', opacity: 0.3 }} />
               <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 6 }}>
-                {evidenceList.length === 0 ? 'No evidence uploaded yet' : 'No items match your search'}
+                {isFolderEmpty
+                  ? 'No evidence in this case yet'
+                  : evidenceList.length === 0
+                    ? 'No evidence uploaded yet'
+                    : 'No items match your search'}
               </div>
               <div style={{ fontSize: 12 }}>
-                {evidenceList.length === 0
+                {isFolderEmpty
+                  ? 'Upload evidence to this case in the Lab. It will appear in this folder automatically.'
+                  : evidenceList.length === 0
                   ? 'Upload evidence files in the Lab to start an investigation.'
                   : 'Try different search terms or clear filters.'}
               </div>
@@ -279,6 +452,7 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
                 return (
                   <div
                     key={ev.id}
+                    data-royal-tilt
                     onClick={() => setSelectedId(isSelected ? null : ev.id)}
                     style={{
                       ...s.card,
@@ -442,11 +616,12 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
                 overflow: 'hidden',
               }}
             >
-              {selectedEvidence.previewUrl && selectedEvidence.mediaType === 'image' ? (
+              {selectedImageUrl && selectedEvidence.mediaType === 'image' ? (
                 <img
-                  src={selectedEvidence.previewUrl}
+                  src={selectedImageUrl}
                   alt={selectedEvidence.fileName}
                   style={{ width: '100%', maxHeight: 280, objectFit: 'contain', background: 'var(--vl-surface-elevated)' }}
+                  onError={() => void handleSelectedImageError()}
                 />
               ) : selectedEvidence.previewUrl && selectedEvidence.mediaType === 'video' ? (
                 <video
@@ -540,6 +715,68 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
               ))}
             </div>
 
+            {selectedEvidence.mediaType === 'image' && (
+              <div style={{ ...s.card, padding: '16px 18px' }}>
+                <span style={s.label}>Image Location</span>
+                {hasGpsCoordinates && gpsLatitude !== undefined && gpsLongitude !== undefined ? (
+                  <>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
+                        gap: 12,
+                        marginBottom: 14,
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 10.5, color: 'var(--vl-text-dim)', marginBottom: 3 }}>Latitude</div>
+                        <div style={{ fontSize: 12, color: 'var(--vl-text-primary)', fontFamily: 'var(--font-mono)', overflowWrap: 'anywhere' }}>
+                          {gpsLatitude}
+                        </div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 10.5, color: 'var(--vl-text-dim)', marginBottom: 3 }}>Longitude</div>
+                        <div style={{ fontSize: 12, color: 'var(--vl-text-primary)', fontFamily: 'var(--font-mono)', overflowWrap: 'anywhere' }}>
+                          {gpsLongitude}
+                        </div>
+                      </div>
+                      {typeof selectedGps?.altitude === 'number' && Number.isFinite(selectedGps.altitude) && (
+                        <div>
+                          <div style={{ fontSize: 10.5, color: 'var(--vl-text-dim)', marginBottom: 3 }}>Altitude</div>
+                          <div style={{ fontSize: 12, color: 'var(--vl-text-primary)' }}>{selectedGps.altitude} m</div>
+                        </div>
+                      )}
+                      <div>
+                        <div style={{ fontSize: 10.5, color: 'var(--vl-text-dim)', marginBottom: 3 }}>Date taken</div>
+                        <div style={{ fontSize: 12, color: 'var(--vl-text-primary)', overflowWrap: 'anywhere' }}>
+                          {selectedEvidence.metadata.dateTimeOriginal || selectedGps?.timestamp || 'Not recorded'}
+                        </div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 10.5, color: 'var(--vl-text-dim)', marginBottom: 3 }}>Camera model</div>
+                        <div style={{ fontSize: 12, color: 'var(--vl-text-primary)', overflowWrap: 'anywhere' }}>
+                          {selectedEvidence.metadata.cameraModel || 'Not recorded'}
+                        </div>
+                      </div>
+                    </div>
+                    <EvidenceGpsMap latitude={gpsLatitude} longitude={gpsLongitude} />
+                    <a
+                      href={`https://www.openstreetmap.org/?mlat=${encodeURIComponent(gpsLatitude)}&mlon=${encodeURIComponent(gpsLongitude)}#map=16/${encodeURIComponent(gpsLatitude)}/${encodeURIComponent(gpsLongitude)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ display: 'inline-block', marginTop: 10, color: 'var(--vl-ice-cyan)', fontSize: 11.5, fontWeight: 600 }}
+                    >
+                      Open location in OpenStreetMap
+                    </a>
+                  </>
+                ) : (
+                  <div style={{ fontSize: 12, color: 'var(--vl-text-secondary)', lineHeight: 1.5 }}>
+                    No GPS data found in this image.
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Metadata / analysis observations */}
             {selectedEvidence.metadata?.inconsistenciesDetected &&
               selectedEvidence.metadata.inconsistenciesDetected.length > 0 && (
@@ -625,9 +862,9 @@ export const EvidenceRoomView: React.FC<EvidenceRoomViewProps> = ({
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
+    </RoyalPageFrame>
   );
 };
-
-// Fix missing import at top
-import { Archive } from 'lucide-react';

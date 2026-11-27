@@ -37,6 +37,7 @@ import {
 } from '@/lib/storage';
 import type { DocumentAnalysisResult } from '@/types/documentForensics';
 import { syncFetchDocumentAnalyses, syncGetDocumentReportUrl } from '@/lib/supabase-sync';
+import { RoyalPageFrame } from '@/components/common/RoyalPageFrame';
 
 export interface SavedReport {
   id: string;
@@ -380,6 +381,7 @@ export const HistoryRoomView: React.FC<HistoryRoomViewProps> = ({
   };
 
   return (
+    <RoyalPageFrame variant="history">
     <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-6 text-slate-200">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-5">
@@ -515,7 +517,7 @@ export const HistoryRoomView: React.FC<HistoryRoomViewProps> = ({
               </p>
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-3" data-royal-timeline>
               {filteredReports.map((rep) => {
                 const isExpanded = expandedId === rep.id;
                 const statusMeta = CONCLUSION_LABELS[rep.conclusion] || CONCLUSION_LABELS.inconclusive;
@@ -523,6 +525,7 @@ export const HistoryRoomView: React.FC<HistoryRoomViewProps> = ({
                 return (
                   <div
                     key={rep.id}
+                    data-royal-tilt
                     className="p-4 bg-slate-900/80 rounded-xl border border-slate-800 hover:border-slate-700 transition shadow-sm space-y-3"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -748,5 +751,6 @@ export const HistoryRoomView: React.FC<HistoryRoomViewProps> = ({
         </div>
       </div>
     </div>
+    </RoyalPageFrame>
   );
 };

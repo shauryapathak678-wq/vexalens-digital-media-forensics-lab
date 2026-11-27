@@ -4,7 +4,7 @@ import { DestinationCard, type DestinationCardConfig } from '@/components/common
 export type PortalSection = 'lab' | 'admin' | 'evidence_room' | 'history_room';
 
 interface MainPortalViewProps {
-  userRole: 'investigator' | 'lead_analyst' | 'administrator';
+  isAdministrator: boolean;
   onRefreshProfile: () => Promise<string>;
   onSignInToSupabase: () => void;
   onSelectSection: (section: PortalSection) => void;
@@ -59,12 +59,11 @@ const cards: (Omit<DestinationCardConfig, 'id'> & { id: PortalSection; restricte
 ];
 
 export const MainPortalView: React.FC<MainPortalViewProps> = ({
-  userRole,
+  isAdministrator,
   onRefreshProfile,
   onSignInToSupabase,
   onSelectSection,
 }) => {
-  const isAdministrator = userRole === 'administrator';
   const [refreshingProfile, setRefreshingProfile] = useState(false);
   const [profileMessage, setProfileMessage] = useState('');
   const [enteringDestination, setEnteringDestination] = useState<PortalSection | null>(null);

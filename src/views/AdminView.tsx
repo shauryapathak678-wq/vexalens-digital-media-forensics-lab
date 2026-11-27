@@ -17,6 +17,7 @@ import {
   Clock,
   Users,
   BarChart3,
+  Cpu,
   FileText,
   RotateCcw,
   XCircle,
@@ -25,6 +26,8 @@ import {
 } from 'lucide-react';
 import type { DocumentAnalysisResult } from '@/types/documentForensics';
 import { syncFetchDocumentAnalyses } from '@/lib/supabase-sync';
+import { ModelManagementPanel } from '@/components/admin/ModelManagementPanel';
+import { RoyalPageFrame } from '@/components/common/RoyalPageFrame';
 
 interface AdminViewProps {
   investigations: Investigation[];
@@ -57,6 +60,8 @@ const PRIORITY_COLORS: Record<string, string> = {
   medium: '#648CFF',
   low: '#48D597',
 };
+
+type AdminTab = 'overview' | 'cases' | 'audit' | 'analytics' | 'models';
 
 function StatusBadge({ status }: { status: CaseStatus }) {
   const c = STATUS_COLORS[status];
@@ -91,7 +96,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   onSelectCase,
   onNavigateTab,
 }) => {
-  const [adminTab, setAdminTab] = useState<'overview' | 'cases' | 'audit' | 'analytics'>('overview');
+  const [adminTab, setAdminTab] = useState<AdminTab>('overview');
   const [search, setSearch] = useState('');
   const [filterStatus, setFilterStatus] = useState<CaseStatus | 'all'>('all');
   const [filterPriority, setFilterPriority] = useState<string>('all');
@@ -163,7 +168,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
   };
 
   return (
-    <div style={s.container}>
+    <RoyalPageFrame variant="admin">
+    <div className="royal-admin-layout" style={s.container}>
       {/* Page header */}
       <div style={{ marginBottom: 28 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
@@ -222,7 +228,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         ].map((stat, i) => {
           const Icon = stat.icon;
           return (
-            <div key={i} style={{ ...s.card, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div key={i} data-royal-tilt style={{ ...s.card, display: 'flex', flexDirection: 'column', gap: 8 }}>
               <Icon style={{ width: 16, height: 16, color: stat.color }} />
               <div style={{ fontSize: 24, fontWeight: 700, color: stat.color, fontFamily: 'var(--font-mono)', lineHeight: 1 }}>
                 {stat.value}
@@ -268,10 +274,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
           { id: 'cases', label: 'Dossiers & Cases', count: investigations.length, icon: FileText },
           { id: 'audit', label: 'Activity Audit Log', count: activityLogs.length, icon: Clock },
           { id: 'analytics', label: 'Case Metrics & Analytics', count: undefined, icon: BarChart3 },
+          ...(isAdmin ? [{ id: 'models' as const, label: 'Model Management', count: undefined, icon: Cpu }] : []),
         ].map((t) => (
           <button
             key={t.id}
-            onClick={() => setAdminTab(t.id as any)}
+            onClick={() => setAdminTab(t.id as AdminTab)}
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -299,7 +306,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         ))}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: adminTab === 'cases' ? '1fr' : adminTab === 'audit' || adminTab === 'analytics' ? '1fr' : '1fr 340px', gap: 20 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: adminTab === 'cases' || adminTab === 'audit' || adminTab === 'analytics' || adminTab === 'models' ? '1fr' : '1fr 340px', gap: 20 }}>
         {/* Left: investigations list (shown in overview or cases) */}
         {(adminTab === 'overview' || adminTab === 'cases') && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -845,6 +852,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
           </div>
         )}
       </div>
+      {adminTab === 'models' && isAdmin && (
+        <div style={{ marginTop: 16 }}>
+          <ModelManagementPanel />
+        </div>
+      )}
     </div>
+    </RoyalPageFrame>
   );
 };

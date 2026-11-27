@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   analyzeWithPuterAI,
   connectPuterAccount,
+  formatPuterError,
+  formatPuterMicrocents,
   getDefaultPuterModel,
   getPuterMonthlyUsage,
   isPuterAvailable,
@@ -92,6 +94,7 @@ describe('Puter AI Image Detection', () => {
       expect.objectContaining({
         model: 'gpt-5.4-nano',
         fallback: false,
+        stream: true,
       }),
     );
     expect(result.assessment).toBe('possible_ai_generated');
@@ -102,6 +105,54 @@ describe('Puter AI Image Detection', () => {
     expect(result.usage).toEqual({ inputTokens: 318, outputTokens: 143, costMicrocents: 1200 });
     expect(result.sha256).toBe('01'.repeat(32));
     expect(result).not.toHaveProperty('confidence');
+  });
+
+  it('updates estimated streamed tokens and then replaces them with Puter exact totals', async () => {
+    const text = JSON.stringify(imageAssessment);
+    const chat = vi.fn().mockResolvedValue((async function* () {
+      yield { type: 'text', text: text.slice(0, 20) };
+      yield { type: 'text', text: text.slice(20) };
+      yield {
+        type: 'usage',
+        usage: { prompt_tokens: 123, completion_tokens: 45, cost: 1200 },
+        usageDetails: { inputTokens: 123, outputTokens: 45 },
+      };
+    })());
+    const onTokenProgress = vi.fn();
+    testWindow.puter = { ai: { chat } };
+
+    const result = await analyzeWithPuterAI(
+      makeFile(),
+      'investigation-1',
+      'evidence-1',
+      testModel,
+      undefined,
+      undefined,
+      onTokenProgress,
+    );
+
+    expect(onTokenProgress).toHaveBeenNthCalledWith(1, {
+      estimatedOutputTokens: 5,
+      isExact: false,
+    });
+    expect(onTokenProgress).toHaveBeenLastCalledWith({
+      estimatedOutputTokens: Math.ceil(text.length / 4),
+      inputTokens: 123,
+      outputTokens: 45,
+      costMicrocents: 1200,
+      isExact: true,
+    });
+    expect(result.usage).toEqual({ inputTokens: 123, outputTokens: 45, costMicrocents: 1200 });
+  });
+
+  it('surfaces errors sent as Puter stream chunks', async () => {
+    const chat = vi.fn().mockResolvedValue((async function* () {
+      yield { type: 'error', code: 'low_balance', message: 'Your account does not have enough funding.' };
+    })());
+    testWindow.puter = { ai: { chat } };
+
+    await expect(analyzeWithPuterAI(makeFile(), 'case', 'evidence', testModel))
+      .rejects.toThrow('insufficient balance');
   });
 
   it('lists image-capable Google, OpenAI, and Claude models using their exact Puter IDs', async () => {
@@ -191,6 +242,21 @@ describe('Puter AI Image Detection', () => {
       appResourcesMicrocents: 750_000,
       aiRequestCount: 3,
     });
+  });
+
+  it('displays small nonzero Puter balances without rounding them to zero', () => {
+    expect(formatPuterMicrocents(0)).toBe('$0.0000');
+    expect(formatPuterMicrocents(1)).toBe('$0.00000001');
+    expect(formatPuterMicrocents(1_200)).toBe('$0.000012');
+  });
+
+  it('explains Puter low-balance errors without implying VexaLens can add funds', () => {
+    const message = formatPuterError(new Error(
+      'Low Balance: Your account does not have enough funding to complete this request. Please upgrade to continue.',
+    ));
+
+    expect(message).toContain('insufficient balance');
+    expect(message).toContain('VexaLens cannot add Puter funds');
   });
 
   it('supports Puter sign-in and reads the actual connection state', async () => {

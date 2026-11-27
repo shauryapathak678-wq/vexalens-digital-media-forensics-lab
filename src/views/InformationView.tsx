@@ -75,8 +75,7 @@ const principles = [
 ];
 
 const analysisTools = [
-  { title: 'Image & ELA', text: 'Inspect image metadata, compression differences, and visual indicators.', icon: ImageIcon },
-  { title: 'ELA Laboratory', text: 'Review recompression differences with the analysis limitations in view.', icon: ScanSearch },
+  { title: 'Image Forensics', text: 'Inspect image metadata, compression differences, and visual indicators.', icon: ImageIcon },
   { title: 'Metadata Inspector', text: 'Inspect metadata available from supported evidence files.', icon: FileSearch },
   { title: 'Video Forensics', text: 'Review video evidence and inspect extracted frames.', icon: Video },
   { title: 'Audio Forensics', text: 'Examine audio signals and supported authenticity indicators.', icon: AudioLines },

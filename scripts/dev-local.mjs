@@ -1,19 +1,22 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import dotenv from 'dotenv';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+dotenv.config({ path: path.join(root, '.env') });
 const venvPython = path.join(
   root,
   'age-gender-estimation',
   'venv',
   process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python',
 );
-const python = process.env.VEXALENS_PYTHON
-  || (existsSync(venvPython) ? venvPython : process.platform === 'win32' ? 'python' : 'python3');
+const systemPython = process.platform === 'win32' ? 'python' : 'python3';
+const python = process.env.VEXALENS_PYTHON || (existsSync(venvPython) ? venvPython : systemPython);
 const backendHealthUrl = 'http://127.0.0.1:8000/api/ela/health';
+const requiredBackendFeatures = ['reverse_media_fingerprint', 'video_genealogy'];
 const children = [];
 let stopping = false;
 
@@ -36,15 +39,22 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function backendIsHealthy() {
+async function getBackendHealthStatus() {
   try {
     const response = await fetch(backendHealthUrl, { signal: AbortSignal.timeout(1500) });
-    if (!response.ok) return false;
+    if (!response.ok) return 'unavailable';
     const body = await response.json();
-    return body.status === 'operational';
+    if (body.status !== 'operational') return 'unavailable';
+    return Array.isArray(body.features) && requiredBackendFeatures.every((feature) => body.features.includes(feature))
+      ? 'current'
+      : 'outdated';
   } catch {
-    return false;
+    return 'unavailable';
   }
+}
+
+async function backendIsHealthy() {
+  return (await getBackendHealthStatus()) === 'current';
 }
 
 async function waitForBackend(backend, getSpawnError) {
@@ -62,6 +72,7 @@ async function waitForBackend(backend, getSpawnError) {
 }
 
 async function runInstaller() {
+  process.env.VEXALENS_PYTHON = python;
   await new Promise((resolve, reject) => {
     const installer = spawnChild(python, [
       '-m',
@@ -84,9 +95,16 @@ async function main() {
     return;
   }
 
+  process.env.VEXALENS_PYTHON = python;
   let ownedBackend = null;
-  if (await backendIsHealthy()) {
+  let backendSpawnError = null;
+  const backendStatus = await getBackendHealthStatus();
+  if (backendStatus === 'current') {
     console.log('[VexaLens] Reusing the healthy local backend at 127.0.0.1:8000.');
+  } else if (backendStatus === 'outdated') {
+    throw new Error(
+      'An older VexaLens backend is still running on port 8000 and does not provide reverse-media fingerprinting. Stop that specific process, then run npm run dev again.'
+    );
   } else {
     console.log(`[VexaLens] Starting local FastAPI backend with ${python}.`);
     ownedBackend = spawnChild(python, [
@@ -98,7 +116,6 @@ async function main() {
       '--port',
       '8000',
     ]);
-    let backendSpawnError = null;
     ownedBackend.once('error', (error) => {
       backendSpawnError = error;
       console.error(`[VexaLens] Could not start Python backend: ${error.message}`);
@@ -110,10 +127,9 @@ async function main() {
         stopChildren(code ?? 1);
       }
     });
-    await waitForBackend(ownedBackend, () => backendSpawnError);
   }
 
-  console.log('[VexaLens] Starting the web app.');
+  console.log('[VexaLens] Starting the web app without waiting for backend initialization.');
   const frontend = spawnChild(process.execPath, [
     path.join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs'),
     'server.ts',
@@ -128,6 +144,13 @@ async function main() {
 
   process.on('SIGINT', () => stopChildren(0));
   process.on('SIGTERM', () => stopChildren(0));
+
+  if (ownedBackend) {
+    void waitForBackend(ownedBackend, () => backendSpawnError).then(
+      () => console.log('[VexaLens] Local backend is ready.'),
+      (error) => console.error(`[VexaLens] Local backend did not become ready: ${error.message}`),
+    );
+  }
 }
 
 main().catch((error) => {

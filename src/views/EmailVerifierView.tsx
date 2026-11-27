@@ -8,9 +8,11 @@ import {
   FileText,
   Mail,
   Plus,
+  Play,
   Printer,
   ShieldAlert,
   UploadCloud,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -30,6 +32,21 @@ const MAX_SCREENSHOT_BYTES = 25 * 1024 * 1024;
 const MAX_EML_BYTES = 20 * 1024 * 1024;
 const MAX_COMBINED_BYTES = 40 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const EMAIL_SIMULATOR_FIELDS = [
+  { field: 'From', screenshot: 'security@example.test', original: 'security@example.test' },
+  { field: 'To', screenshot: 'reviewer@example.test', original: 'reviewer@example.test' },
+  { field: 'Subject', screenshot: 'Account activity notice — verify now', original: 'Account activity notice' },
+  { field: 'Date', screenshot: '25 Nov 2025, 09:00 UTC', original: '25 Nov 2025, 09:00 UTC' },
+] as const;
+const EMAIL_SIMULATOR_EML = `From: Example Security <security@example.test>
+To: Reviewer <reviewer@example.test>
+Subject: Account activity notice
+Date: Tue, 25 Nov 2025 09:00:00 +0000
+Message-ID: <demo-001@example.test>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+This synthetic message exists only for the VexaLens email-verifier simulator.`;
 
 const EMAIL_VERIFIER_MIGRATION_SQL = `-- Apply in Supabase Dashboard -> SQL Editor:
 alter table public.evidence_items
@@ -212,6 +229,7 @@ export const EmailVerifierView: React.FC<EmailVerifierViewProps> = ({
   const [selectedField, setSelectedField] = useState('');
   const [zoom, setZoom] = useState(1);
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
+  const [showSimulator, setShowSimulator] = useState(false);
 
   const selectedCase = investigations.find((item) => item.id === selectedCaseId)
     || (selectedCaseId === currentCase?.id ? currentCase : undefined);
@@ -479,13 +497,80 @@ export const EmailVerifierView: React.FC<EmailVerifierViewProps> = ({
 
   return (
     <main className="mx-auto max-w-7xl space-y-6 p-5 pb-16 sm:p-8">
-      <header className="rounded-2xl border border-cyan-500/20 bg-gradient-to-br from-cyan-950/30 via-slate-950/60 to-violet-950/20 p-6 sm:p-8">
-        <p className="font-mono text-[10px] uppercase tracking-[.24em] text-cyan-300">VexaLens email forensics</p>
-        <h1 className="mt-2 text-2xl font-bold text-[var(--vl-text-primary)] sm:text-3xl">Email Screenshot vs Original Email Verifier</h1>
-        <p className="mt-3 max-w-3xl text-sm leading-6 text-[var(--vl-text-secondary)]">
-          Compare visible screenshot information with a supplied EML source. A match does not establish who sent the email, and a difference does not prove deliberate forgery.
-        </p>
+      <header className="flex flex-col justify-between gap-5 rounded-2xl border border-cyan-500/20 bg-gradient-to-br from-cyan-950/30 via-slate-950/60 to-violet-950/20 p-6 sm:flex-row sm:items-center sm:p-8">
+        <div>
+          <p className="font-mono text-[10px] uppercase tracking-[.24em] text-cyan-300">VexaLens email forensics</p>
+          <h1 className="mt-2 text-2xl font-bold text-[var(--vl-text-primary)] sm:text-3xl">Email Screenshot vs Original Email Verifier</h1>
+          <p className="mt-3 max-w-3xl text-sm leading-6 text-[var(--vl-text-secondary)]">
+            Compare visible screenshot information with a supplied EML source. A match does not establish who sent the email, and a difference does not prove deliberate forgery.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowSimulator((visible) => !visible)}
+          aria-expanded={showSimulator}
+          className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-cyan-400/40 bg-cyan-500/10 px-4 py-2.5 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-500/20"
+        >
+          {showSimulator ? <X className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+          {showSimulator ? 'Hide simulator' : 'Run simulator'}
+        </button>
       </header>
+
+      {showSimulator && (
+        <section aria-label="Email verifier simulator" className="space-y-4 rounded-2xl border border-cyan-500/30 bg-[var(--vl-surface)] p-5 sm:p-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="font-mono text-[10px] uppercase tracking-[.2em] text-cyan-300">Simulator · synthetic sample</p>
+              <h2 className="mt-1 text-lg font-bold text-[var(--vl-text-primary)]">Screenshot vs original EML</h2>
+            </div>
+            <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1 text-[10px] font-semibold uppercase text-amber-100">
+              Demonstration only
+            </span>
+          </div>
+          <p className="text-xs leading-5 text-[var(--vl-text-secondary)]">
+            This scripted example intentionally changes the subject to demonstrate a discrepancy. It does not analyze real evidence, send files, or save anything to a case.
+          </p>
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="rounded-xl border border-[var(--vl-border-subtle)] p-4">
+              <h3 className="mb-3 text-xs font-bold uppercase tracking-wide text-[var(--vl-text-primary)]">Synthetic screenshot preview</h3>
+              <div className="space-y-2 rounded-lg border border-slate-300 bg-white p-4 text-left text-xs text-slate-800 shadow-sm">
+                <p className="border-b border-slate-200 pb-2 font-semibold">Example Mail · demo account</p>
+                <p><span className="font-semibold">From:</span> security@example.test</p>
+                <p><span className="font-semibold">To:</span> reviewer@example.test</p>
+                <p><span className="font-semibold">Subject:</span> Account activity notice — verify now</p>
+                <p><span className="font-semibold">Date:</span> 25 Nov 2025, 09:00 UTC</p>
+                <p className="border-t border-slate-200 pt-2 text-slate-600">This is a computer-generated demonstration message.</p>
+              </div>
+            </div>
+            <div className="rounded-xl border border-[var(--vl-border-subtle)] p-4">
+              <h3 className="mb-3 text-xs font-bold uppercase tracking-wide text-[var(--vl-text-primary)]">Synthetic original email (.eml)</h3>
+              <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[var(--vl-surface-elevated)] p-3 text-[11px] leading-5 text-[var(--vl-text-secondary)]">{EMAIL_SIMULATOR_EML}</pre>
+            </div>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {EMAIL_SIMULATOR_FIELDS.map(({ field, screenshot, original }) => {
+              const matches = screenshot === original;
+              return (
+                <div
+                  key={field}
+                  className={`rounded-xl border p-3 ${matches
+                    ? 'border-emerald-500/30 bg-emerald-500/10'
+                    : 'border-rose-500/40 bg-rose-500/10'}`}
+                >
+                  <p className={`text-xs font-bold ${matches ? 'text-emerald-200' : 'text-rose-200'}`}>
+                    {field} · {matches ? 'Match' : 'Mismatch'}
+                  </p>
+                  <p className="mt-2 break-words text-[11px] text-[var(--vl-text-secondary)]">Screenshot: {screenshot}</p>
+                  <p className="mt-1 break-words text-[11px] text-[var(--vl-text-secondary)]">Original: {original}</p>
+                </div>
+              );
+            })}
+          </div>
+          <p role="status" className="rounded-lg border border-amber-500/20 bg-amber-500/[0.04] p-3 text-xs leading-5 text-amber-100/90">
+            Simulated discrepancy: the screenshot subject differs from the original EML subject. This is not a forensic finding and is not evidence that any real email was altered.
+          </p>
+        </section>
+      )}
 
       <section className="grid gap-5 lg:grid-cols-[1fr_1.1fr]">
         <div className="space-y-4 rounded-2xl border border-[var(--vl-border)] bg-[var(--vl-surface)] p-5">

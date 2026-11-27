@@ -117,6 +117,96 @@ function isOriginAnalysisResult(value: unknown): value is OriginAnalysisResult {
     Array.isArray(result.limitations);
 }
 
+interface ReverseSearchResult {
+  evidenceId: string;
+  investigationId: string;
+  fileName: string;
+  sourceSha256: string;
+  analyzedAt: string;
+  externalProcessingConsent: boolean;
+  provider: string;
+  providerStatus: string;
+  providerMessage?: string;
+  webMatches: Array<{
+    category: string;
+    url?: string;
+    title?: string;
+    imageUrl?: string;
+    description?: string;
+    score?: number;
+    frameIndex: number;
+    timestampSeconds: number | null;
+  }>;
+  localMatches: Array<{
+    evidenceId: string;
+    matchType: 'exact_file' | 'visually_similar_frame';
+    frameIndex?: number;
+    candidateFrameIndex?: number;
+    timestampSeconds?: number | null;
+    hammingDistance?: number;
+    note: string;
+  }>;
+  fingerprint: {
+    media_type: 'image' | 'video';
+    source_sha256: string;
+    video_metadata: Record<string, number> | null;
+    frames: Array<{
+      frame_index: number;
+      timestamp_seconds: number | null;
+      width: number;
+      height: number;
+      thumbnail_base64: string;
+    }>;
+    limitations: string[];
+    processing_seconds: number;
+  };
+  limitations: string[];
+}
+
+function isReverseSearchResult(value: unknown): value is ReverseSearchResult {
+  if (!value || typeof value !== 'object') return false;
+  const result = value as Partial<ReverseSearchResult>;
+  const fingerprint = result.fingerprint;
+  return typeof result.evidenceId === 'string' &&
+    typeof result.investigationId === 'string' &&
+    typeof result.fileName === 'string' &&
+    typeof result.sourceSha256 === 'string' &&
+    /^[a-f0-9]{64}$/i.test(result.sourceSha256) &&
+    typeof result.analyzedAt === 'string' &&
+    typeof result.externalProcessingConsent === 'boolean' &&
+    typeof result.provider === 'string' &&
+    typeof result.providerStatus === 'string' &&
+    Array.isArray(result.webMatches) &&
+    result.webMatches.every((match) =>
+      Boolean(match) &&
+      typeof match.category === 'string' &&
+      Number.isInteger(match.frameIndex) &&
+      (match.timestampSeconds === null || (typeof match.timestampSeconds === 'number' && Number.isFinite(match.timestampSeconds)))
+    ) &&
+    Array.isArray(result.localMatches) &&
+    result.localMatches.every((match) =>
+      Boolean(match) &&
+      typeof match.evidenceId === 'string' &&
+      (match.matchType === 'exact_file' || match.matchType === 'visually_similar_frame') &&
+      typeof match.note === 'string'
+    ) &&
+    typeof fingerprint === 'object' &&
+    fingerprint !== null &&
+    (fingerprint.media_type === 'image' || fingerprint.media_type === 'video') &&
+    fingerprint.source_sha256.toLowerCase() === result.sourceSha256.toLowerCase() &&
+    Array.isArray(fingerprint.frames) &&
+    fingerprint.frames.every((frame) =>
+      Number.isInteger(frame.frame_index) &&
+      (frame.timestamp_seconds === null || (typeof frame.timestamp_seconds === 'number' && Number.isFinite(frame.timestamp_seconds))) &&
+      Number.isFinite(frame.width) &&
+      Number.isFinite(frame.height) &&
+      typeof frame.thumbnail_base64 === 'string'
+    ) &&
+    Number.isFinite(fingerprint.processing_seconds) &&
+    Array.isArray(result.limitations) &&
+    result.limitations.every((limitation) => typeof limitation === 'string');
+}
+
 const MAX_ORIGIN_UPLOAD_BYTES = 100 * 1024 * 1024;
 const ACCEPTED_ORIGIN_MIME_TYPES = new Set([
   'image/jpeg',
@@ -290,10 +380,10 @@ function saveOriginReport(
     addText(`${item.fileName} (${item.mediaType}, ${formatBytes(item.fileSize)})`, 10, true);
     addText(`Evidence ID: ${item.id}`);
     addText(`SHA-256 at ingestion: ${item.sha256Hash || 'Not available'}`);
-    const capturedTime = item.metadata.dateTimeOriginal ||
+    const capturedTime = item.metadata?.dateTimeOriginal ||
       String(getExifToolTag(analysis?.metadata, 'DateTimeOriginal') || getExifToolTag(analysis?.metadata, 'CreateDate') || '');
     addText(`MIME type: ${item.mimeType || 'Not available'} | Captured metadata time: ${capturedTime || 'Not available'} | Intake time: ${formatDate(item.createdAt)}`);
-    addText(`Device: ${[item.metadata.cameraMake, item.metadata.cameraModel].filter(Boolean).join(' ') || 'Not available'} | Software: ${item.metadata.software || 'Not available'}`);
+    addText(`Device: ${[item.metadata?.cameraMake, item.metadata?.cameraModel].filter(Boolean).join(' ') || 'Not available'} | Software: ${item.metadata?.software || 'Not available'}`);
     const location = getEmbeddedLocation(item) ||
       (analysis && analysis.evidenceId === item.id && analysis.sha256.toLowerCase() === item.sha256Hash.toLowerCase()
         ? getExifToolLocation(analysis.metadata)
@@ -359,6 +449,82 @@ function saveOriginReport(
   doc.save(`VexaLens_Origin_Intelligence_${safeCase}.pdf`);
 }
 
+function saveReverseMediaReport(result: ReverseSearchResult): void {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const margin = 18;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const contentWidth = pageWidth - margin * 2;
+  let y = margin;
+  const addText = (text: string, size = 9, bold = false) => {
+    doc.setFont('helvetica', bold ? 'bold' : 'normal');
+    doc.setFontSize(size);
+    const lines = doc.splitTextToSize(text, contentWidth);
+    const height = lines.length * (size * 0.42) + 2;
+    if (y + height > pageHeight - margin) {
+      doc.addPage();
+      y = margin;
+    }
+    doc.text(lines, margin, y);
+    y += height;
+  };
+
+  doc.setFillColor(15, 32, 52);
+  doc.rect(0, 0, pageWidth, 38, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.text('REVERSE MEDIA INTELLIGENCE REPORT', margin, 18);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.text('Local perceptual fingerprints and optional public-index observations', margin, 27);
+  y = 48;
+  doc.setTextColor(25, 38, 55);
+  addText(`Original filename: ${result.fileName}`, 10, true);
+  addText(`Original SHA-256: ${result.sourceSha256}`);
+  addText(`Analysis timestamp: ${result.analyzedAt}`);
+  addText(`Video FPS: ${result.fingerprint.video_metadata?.fps ?? 'Not applicable or unavailable'}`);
+  addText(`Analysis engine: VexaLens local pHash/dHash/aHash fingerprinting`);
+  addText(`External provider: ${result.provider} | status: ${result.providerStatus}`);
+  addText(`External processing consent: ${result.externalProcessingConsent ? 'granted for metadata-stripped image/frame derivatives' : 'not granted; local analysis only'}`);
+  addText(`Sampled frames: ${result.fingerprint.frames.length} | local processing time: ${result.fingerprint.processing_seconds.toFixed(2)} seconds`);
+  addText('Local evidence comparison', 12, true);
+  if (!result.localMatches.length) addText('No matches were found in the available user-scoped local search history.');
+  for (const match of result.localMatches) {
+    addText(`${match.matchType === 'exact_file' ? 'Exact-file SHA-256 match' : 'Visually similar sampled frame'} · evidence ID ${match.evidenceId}`);
+    addText(match.note);
+    if (match.timestampSeconds !== undefined && match.timestampSeconds !== null) {
+      addText(`Source frame timestamp: ${match.timestampSeconds.toFixed(2)} seconds`);
+    }
+  }
+  addText('Public Web Detection observations', 12, true);
+  if (!result.webMatches.length) {
+    addText(result.providerMessage || 'No indexed matches were returned. This does not establish that the media is absent from the web.');
+  }
+  for (const match of result.webMatches.slice(0, 80)) {
+    const where = match.timestampSeconds === null ? '' : ` · sampled frame at ${match.timestampSeconds.toFixed(2)} s`;
+    addText(`${match.category.replace(/_/g, ' ')}${where}`, 9, true);
+    if (match.title) addText(`Page: ${match.title}`);
+    if (match.url) addText(`Page URL: ${match.url}`);
+    if (match.imageUrl) addText(`Image URL: ${match.imageUrl}`);
+    if (match.description) addText(`Description: ${match.description}`);
+    addText('Publication date: Not provided or independently verified.');
+  }
+  addText('Limitations and forensic disclaimer', 12, true);
+  for (const limitation of result.limitations) addText(limitation);
+  addText('A search result, absent result, visual similarity, or indexed page does not by itself establish origin, ownership, authenticity, date, or full-video identity.');
+
+  const pages = doc.getNumberOfPages();
+  for (let page = 1; page <= pages; page += 1) {
+    doc.setPage(page);
+    doc.setFontSize(7);
+    doc.setTextColor(100, 116, 139);
+    doc.text(`VexaLens · ${result.fileName} · Page ${page} of ${pages}`, margin, pageHeight - 8);
+  }
+  const safeName = result.fileName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 50) || 'evidence';
+  doc.save(`VexaLens_Reverse_Media_Search_${safeName}.pdf`);
+}
+
 export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewProps> = ({
   evidenceList,
   investigations,
@@ -388,6 +554,12 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
   const [analysisError, setAnalysisError] = useState('');
   const [analysisNotice, setAnalysisNotice] = useState('');
   const [analysisProgress, setAnalysisProgress] = useState('');
+  const [reverseSearchConfigured, setReverseSearchConfigured] = useState<boolean | null>(null);
+  const [reverseProcessingConsent, setReverseProcessingConsent] = useState(false);
+  const [reverseSearchResult, setReverseSearchResult] = useState<ReverseSearchResult | null>(null);
+  const [reverseSearchBusy, setReverseSearchBusy] = useState(false);
+  const [reverseSearchError, setReverseSearchError] = useState('');
+  const [reverseSearchNotice, setReverseSearchNotice] = useState('');
   const [uploadBusy, setUploadBusy] = useState(false);
   const [uploadError, setUploadError] = useState('');
   const [uploadMessage, setUploadMessage] = useState('');
@@ -396,6 +568,7 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
   const fileInputRef = useRef<HTMLInputElement>(null);
   const analysisRequestId = useRef(0);
   const analysisAbortController = useRef<AbortController | null>(null);
+  const reverseSearchRequestId = useRef(0);
 
   const mediaEvidence = useMemo(
     () => evidenceList.filter((item) => item.mediaType === 'image' || item.mediaType === 'video'),
@@ -409,7 +582,7 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
   const activeAnalysis = activeEvidence && isAnalysisForEvidence(activeEvidence, analysis)
     ? analysis
     : null;
-  const activeSourcePageMetadata = sourcePageResult?.evidenceId === activeEvidence?.id
+  const activeSourcePageMetadata = sourcePageResult && sourcePageResult.evidenceId === activeEvidence?.id
     ? sourcePageResult.metadata
     : null;
   const activeCase = investigations.find((item) => item.id === activeEvidence?.investigationId);
@@ -449,18 +622,24 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
     void fetch('/api/forensics/origin-analysis/status')
       .then(async (response) => {
         if (!response.ok) throw new Error(`Origin analysis status returned HTTP ${response.status}.`);
-        return response.json() as Promise<{ visionConfigured?: boolean; jsonLinkConfigured?: boolean }>;
+        return response.json() as Promise<{
+          visionConfigured?: boolean;
+          jsonLinkConfigured?: boolean;
+          googleWebDetectionConfigured?: boolean;
+        }>;
       })
       .then((status) => {
         if (!cancelled) {
           setVisionConfigured(status.visionConfigured === true);
           setJsonLinkConfigured(status.jsonLinkConfigured === true);
+          setReverseSearchConfigured(status.googleWebDetectionConfigured === true);
         }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
           setVisionConfigured(false);
           setJsonLinkConfigured(false);
+          setReverseSearchConfigured(false);
           setAnalysisError(error instanceof Error ? error.message : 'Could not load origin-analysis service status.');
         }
       });
@@ -525,6 +704,62 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
       } catch (error) {
         if (!cancelled && requestId === analysisRequestId.current) {
           setAnalysisError(error instanceof Error ? error.message : 'Could not load the saved origin analysis.');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeEvidence?.id, activeEvidence?.sha256Hash, caseId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const requestId = ++reverseSearchRequestId.current;
+    setReverseSearchResult(null);
+    setReverseSearchError('');
+    setReverseSearchNotice('');
+    setReverseProcessingConsent(false);
+    setReverseSearchBusy(false);
+    if (!activeEvidence) return () => { cancelled = true; };
+
+    const client = getSupabaseClient();
+    if (!client) return () => { cancelled = true; };
+    void (async () => {
+      try {
+        const { data, error } = await client
+          .from('reverse_media_searches')
+          .select('result, evidence_id')
+          .eq('evidence_id', activeEvidence.id)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (cancelled || requestId !== reverseSearchRequestId.current) return;
+        if (error) {
+          if (/reverse_media_searches|schema cache|does not exist/i.test(error.message)) {
+            setReverseSearchNotice(
+              'Search history is not installed, so prior searches cannot be compared yet. Local fingerprinting still works. Apply supabase/migrations/20261115010000_reverse_media_searches.sql in the Supabase SQL Editor, then reload the schema cache to enable saved history.'
+            );
+            return;
+          }
+          setReverseSearchError(`Saved reverse-search result could not be loaded: ${error.message}`);
+          return;
+        }
+        if (data?.result && typeof data.result === 'object') {
+          const result = data.result as unknown;
+          if (
+            isReverseSearchResult(result) &&
+            result.evidenceId === activeEvidence.id &&
+            result.sourceSha256.toLowerCase() === activeEvidence.sha256Hash.toLowerCase()
+          ) {
+            setReverseSearchResult(result);
+            setReverseSearchNotice('Loaded the most recent saved reverse-search result for this evidence.');
+          } else {
+            setReverseSearchError('Saved reverse-search record has an invalid shape or belongs to different evidence.');
+          }
+        }
+      } catch (error) {
+        if (!cancelled && requestId === reverseSearchRequestId.current) {
+          setReverseSearchError(error instanceof Error ? error.message : 'Could not load saved reverse-search history.');
         }
       }
     })();
@@ -736,6 +971,99 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
     }
   };
 
+  const runReverseMediaSearch = async () => {
+    if (!activeEvidence) return;
+    const evidence = activeEvidence;
+    const requestId = ++reverseSearchRequestId.current;
+    setReverseSearchBusy(true);
+    setReverseSearchError('');
+    setReverseSearchNotice('');
+    setReverseSearchResult(null);
+    try {
+      const session = await getAuthSession();
+      if (!session?.access_token || session.user.id !== evidence.userId) {
+        throw new Error('Sign in as the evidence owner with Supabase before requesting reverse search.');
+      }
+      if (!evidence.previewUrl || evidence.previewUrl === evidence.thumbnailUrl) {
+        throw new Error('The original evidence bytes are not available in this browser session. Reopen or reselect the original evidence, then retry.');
+      }
+      setReverseSearchNotice('Reading and verifying the original evidence bytes before local analysis…');
+      const originalResponse = await fetch(evidence.previewUrl, {
+        signal: AbortSignal.timeout(25_000),
+        cache: 'force-cache',
+      });
+      if (!originalResponse.ok) {
+        throw new Error(`Could not read the evidence preview (HTTP ${originalResponse.status}). Reopen the evidence and retry.`);
+      }
+      const originalBlob = await originalResponse.blob();
+      if (originalBlob.size !== evidence.fileSize) {
+        throw new Error('The browser evidence bytes do not match the recorded file size. The search was stopped.');
+      }
+      const browserSha256 = await calculateSHA256(originalBlob);
+      if (browserSha256.toLowerCase() !== evidence.sha256Hash.toLowerCase()) {
+        throw new Error('The browser evidence bytes do not match the recorded SHA-256. The search was stopped.');
+      }
+      const response = await fetch('/api/forensics/reverse-media-search', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/octet-stream',
+          'X-Evidence-Id': evidence.id,
+          'X-Investigation-Id': evidence.investigationId,
+          'X-Expected-Sha256': browserSha256,
+          'X-Frame-Sample-Count': String(frameSampleCount),
+          'X-External-Processing-Consent': String(reverseProcessingConsent && reverseSearchConfigured === true),
+        },
+        signal: AbortSignal.timeout(70_000),
+        body: originalBlob,
+      });
+      const responseText = await response.text();
+      let payload: {
+        result?: unknown;
+        persistenceStatus?: string;
+        error?: string;
+      };
+      try {
+        const parsed: unknown = JSON.parse(responseText);
+        if (!parsed || typeof parsed !== 'object') throw new Error('Response was not an object.');
+        payload = parsed as typeof payload;
+      } catch {
+        throw new Error(`Reverse media search returned an unreadable response (HTTP ${response.status}).`);
+      }
+      if (!response.ok) throw new Error(payload.error || `Reverse media search failed (HTTP ${response.status}).`);
+      if (
+        !isReverseSearchResult(payload.result) ||
+        payload.result.evidenceId !== evidence.id ||
+        payload.result.sourceSha256.toLowerCase() !== evidence.sha256Hash.toLowerCase()
+      ) {
+        throw new Error('Reverse-search service returned an invalid result or a result for different evidence.');
+      }
+      if (requestId !== reverseSearchRequestId.current) return;
+      setReverseSearchResult(payload.result);
+      setReverseSearchNotice(
+        payload.persistenceStatus === 'saved'
+          ? 'Local fingerprints and any consented public-index results were saved to the investigation audit history.'
+          : 'Search completed locally, but prior-search comparison and saved history are unavailable until the reverse-search migration is applied in Supabase.'
+      );
+      onAddProvenance({
+        evidenceId: evidence.id,
+        investigationId: evidence.investigationId,
+        actionType: 'metadata_check',
+        actor: user.fullName || user.email || 'Authenticated investigator',
+        recordedSha256: evidence.sha256Hash,
+        verifiedMatch: false,
+        notes: `Reverse media search completed with provider status ${payload.result.providerStatus}. ${payload.result.externalProcessingConsent ? 'External processing consent was recorded.' : 'No external provider processing was requested.'} Analysis timestamp: ${payload.result.analyzedAt}.`,
+      });
+    } catch (error) {
+      if (requestId === reverseSearchRequestId.current) {
+        setReverseSearchNotice('');
+        setReverseSearchError(error instanceof Error ? error.message : 'Reverse media search failed.');
+      }
+    } finally {
+      if (requestId === reverseSearchRequestId.current) setReverseSearchBusy(false);
+    }
+  };
+
   const lookupSourcePageMetadata = async () => {
     if (!activeEvidence || !sourcePageConsent) return;
     const requestId = ++sourcePageRequestId.current;
@@ -887,18 +1215,29 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
           </div>
           <h1 className="text-2xl font-bold tracking-tight">Media Origin Intelligence Lab</h1>
           <p className="mt-1 max-w-3xl text-sm" style={{ color: 'var(--vl-text-secondary)' }}>
-            Examine embedded location, device, and timeline metadata and compare files using observed fields only.
+            Review embedded metadata and local or consented public-index similarity leads; neither establishes source or authenticity.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={exportReport}
-          disabled={!activeEvidence}
-          className="inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
-          style={{ borderColor: 'var(--vl-border)', background: 'var(--vl-surface)' }}
-        >
-          <Download size={14} /> Download Origin Report (PDF)
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <a
+            href="/image-trace.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold"
+            style={{ borderColor: 'var(--vl-border)', background: 'var(--vl-surface)', color: 'var(--vl-text-primary)' }}
+          >
+            <FileSearch size={14} /> Open Image Trace
+          </a>
+          <button
+            type="button"
+            onClick={exportReport}
+            disabled={!activeEvidence}
+            className="inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+            style={{ borderColor: 'var(--vl-border)', background: 'var(--vl-surface)' }}
+          >
+            <Download size={14} /> Download Origin Report (PDF)
+          </button>
+        </div>
       </header>
 
       <section className={`${cardClass} flex flex-wrap items-end gap-4`} style={cardStyle}>
@@ -1129,6 +1468,170 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
                     </div>
                   )}
                 </div>
+              </section>
+
+              <section className={`${cardClass} space-y-4`} style={cardStyle}>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="flex items-center gap-2 text-sm font-bold"><Search size={16} /> Reverse Media Intelligence</h2>
+                    <p className="mt-1 max-w-3xl text-[11px]" style={{ color: 'var(--vl-text-secondary)' }}>
+                      Compare local SHA-256/perceptual fingerprints with prior user-scoped searches. Optionally query Google Web Detection for publicly indexed image matches. A video match refers only to the sampled frame.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activeEvidence.mediaType === 'video' && (
+                      <label className="text-[11px]">
+                        Sampled frames
+                        <select
+                          value={frameSampleCount}
+                          onChange={(event) => setFrameSampleCount(Number(event.target.value))}
+                          className="ml-2 rounded-md border px-2 py-1"
+                          style={{ background: 'var(--vl-surface-elevated)', borderColor: 'var(--vl-border)', color: 'var(--vl-text-primary)' }}
+                        >
+                          {[1, 2, 4, 6, 8].map((count) => <option key={count} value={count}>{count}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void runReverseMediaSearch()}
+                      disabled={reverseSearchBusy || reverseSearchConfigured === null}
+                      className="rounded-lg border px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+                      style={{ borderColor: 'var(--vl-border)', background: 'var(--vl-surface-elevated)' }}
+                    >
+                      {reverseSearchBusy ? 'Searching…' : reverseProcessingConsent ? 'Search local + public index' : 'Search local evidence'}
+                    </button>
+                    {reverseSearchResult && (
+                      <button
+                        type="button"
+                        onClick={() => saveReverseMediaReport(reverseSearchResult)}
+                        className="inline-flex items-center gap-1 rounded-lg border px-3 py-2 text-xs font-semibold"
+                        style={{ borderColor: 'var(--vl-border)', background: 'var(--vl-surface-elevated)' }}
+                      >
+                        <Download size={13} /> Download report
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {reverseSearchConfigured ? (
+                  <label className="flex items-start gap-2 rounded-lg border p-3 text-[11px]" style={{ borderColor: 'var(--vl-border)', background: 'var(--vl-surface-elevated)' }}>
+                    <input
+                      type="checkbox"
+                      checked={reverseProcessingConsent}
+                      onChange={(event) => setReverseProcessingConsent(event.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      I consent to send locally generated, metadata-stripped image or sampled-video-frame derivatives to Google Cloud Vision Web Detection. This may incur provider charges and is subject to Google processing, quota, and retention policies. The preserved original is not sent. Unchecked means local evidence comparison only.
+                    </span>
+                  </label>
+                ) : (
+                  <p className="rounded-lg border p-3 text-[11px]" style={{ borderColor: 'var(--vl-border)', color: 'var(--vl-text-secondary)' }}>
+                    {reverseSearchConfigured === false
+                      ? 'Google Web Detection is not configured. Local SHA-256 and perceptual comparison remains available; add the server-only GOOGLE_CLOUD_VISION_API_KEY and restart the server to enable consented public-index searches.'
+                      : 'The API status could not be reached. Check the VexaLens server and reload this page.'}
+                  </p>
+                )}
+
+                {reverseSearchError && <p role="alert" className="flex items-start gap-2 text-xs text-rose-300"><AlertTriangle size={14} className="mt-0.5 shrink-0" />{reverseSearchError}</p>}
+                {reverseSearchNotice && <p role="status" className="text-xs text-emerald-300">{reverseSearchNotice}</p>}
+                {reverseSearchBusy && (
+                  <p role="status" className="text-xs" style={{ color: 'var(--vl-text-secondary)' }}>
+                    Verifying the original SHA-256, then sampling media locally{reverseProcessingConsent ? ' and querying Google Web Detection' : ''}…
+                  </p>
+                )}
+                {reverseSearchResult && (
+                  <div className="space-y-4 rounded-lg border p-3" style={{ borderColor: 'var(--vl-border)', background: 'var(--vl-surface-elevated)' }}>
+                    <div className="grid gap-2 text-[11px] sm:grid-cols-2">
+                      <p><strong>Analysis time:</strong> {formatDate(reverseSearchResult.analyzedAt)}</p>
+                      <p><strong>Original SHA-256:</strong> <span className="break-all font-mono">{reverseSearchResult.sourceSha256}</span></p>
+                      <p><strong>Local fingerprint engine:</strong> pHash/dHash/aHash</p>
+                      <p><strong>Local processing:</strong> {reverseSearchResult.fingerprint.processing_seconds.toFixed(2)} s</p>
+                      {reverseSearchResult.fingerprint.video_metadata && (
+                        <>
+                          <p><strong>Video FPS:</strong> {reverseSearchResult.fingerprint.video_metadata.fps}</p>
+                          <p><strong>Video duration:</strong> {reverseSearchResult.fingerprint.video_metadata.duration_seconds?.toFixed(2)} s</p>
+                        </>
+                      )}
+                      <p><strong>Google Web Detection:</strong> {reverseSearchResult.providerStatus}</p>
+                      <p><strong>External processing:</strong> {reverseSearchResult.externalProcessingConsent ? 'consented; derivative images only' : 'not requested'}</p>
+                    </div>
+
+                    <div className="space-y-2">
+                      <h3 className="text-xs font-bold">Local evidence matches</h3>
+                      {!reverseSearchResult.localMatches.length && (
+                        <p className="text-[11px]" style={{ color: 'var(--vl-text-secondary)' }}>
+                          No local match was found in the most recent 100 user-scoped reverse-search records. This is not a search of the public web or all workspace files.
+                        </p>
+                      )}
+                      {reverseSearchResult.localMatches.map((match, index) => {
+                        const matchedEvidence = evidenceList.find((item) => item.id === match.evidenceId);
+                        return (
+                          <article key={`${match.evidenceId}-${index}`} className="rounded-md border p-3 text-[11px]" style={{ borderColor: 'var(--vl-border)' }}>
+                            <strong>{match.matchType === 'exact_file' ? 'Exact-file SHA-256 match' : 'Visually similar sampled frame'}</strong>
+                            <p>{matchedEvidence?.fileName || `Evidence ${match.evidenceId}`}</p>
+                            {match.hammingDistance !== undefined && <p>pHash Hamming distance: {match.hammingDistance}/64 (lower is more visually similar; not a probability).</p>}
+                            {match.timestampSeconds !== undefined && match.timestampSeconds !== null && <p>Source video timestamp: {match.timestampSeconds.toFixed(2)} s</p>}
+                            <p style={{ color: 'var(--vl-text-secondary)' }}>{match.note}</p>
+                          </article>
+                        );
+                      })}
+                    </div>
+
+                    <div className="space-y-2">
+                      <h3 className="text-xs font-bold">Publicly indexed Web Detection observations</h3>
+                      {!reverseSearchResult.webMatches.length && (
+                        <p className="text-[11px]" style={{ color: 'var(--vl-text-secondary)' }}>
+                          {reverseSearchResult.providerMessage || 'No indexed matches were returned. This does not establish that the media is absent from the web.'}
+                        </p>
+                      )}
+                      {reverseSearchResult.webMatches.map((match, index) => (
+                        <article key={`${match.category}-${match.url || match.imageUrl || match.description || index}`} className="rounded-md border p-3 text-[11px]" style={{ borderColor: 'var(--vl-border)' }}>
+                          <div className="flex flex-wrap justify-between gap-2">
+                            <strong>{match.category.replace(/_/g, ' ')}</strong>
+                            <span>{match.timestampSeconds === null ? 'Still image' : `Sampled video frame · ${match.timestampSeconds.toFixed(2)} s`}</span>
+                          </div>
+                          {match.title && <p className="mt-1 font-semibold">{match.title}</p>}
+                          {match.description && <p className="mt-1">{match.description}{match.score === undefined ? '' : ` · provider score ${match.score.toFixed(3)}, not a calibrated probability`}</p>}
+                          {match.url && <a className="mt-1 block break-all underline" href={match.url} target="_blank" rel="noreferrer">Open matching page: {match.url}</a>}
+                          {match.imageUrl && <a className="mt-1 block break-all underline" href={match.imageUrl} target="_blank" rel="noreferrer">Open indexed image: {match.imageUrl}</a>}
+                          <p className="mt-1" style={{ color: 'var(--vl-text-secondary)' }}>Publication date: Not provided or independently verified.</p>
+                        </article>
+                      ))}
+                    </div>
+
+                    {reverseSearchResult.fingerprint.frames.length > 0 && (
+                      <div className="space-y-2">
+                        <h3 className="text-xs font-bold">Locally sampled frames</h3>
+                        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                          {reverseSearchResult.fingerprint.frames.map((frame) => (
+                            <figure key={frame.frame_index} className="rounded-md border p-2" style={{ borderColor: 'var(--vl-border)' }}>
+                              <img
+                                src={`data:image/jpeg;base64,${frame.thumbnail_base64}`}
+                                alt={`Locally sampled frame ${frame.frame_index + 1}`}
+                                className="max-h-40 w-full rounded object-contain"
+                              />
+                              <figcaption className="mt-1 text-[10px]" style={{ color: 'var(--vl-text-secondary)' }}>
+                                {reverseSearchResult.fingerprint.media_type === 'video'
+                                  ? `Frame ${frame.frame_index + 1} · ${frame.timestamp_seconds?.toFixed(2) ?? 'timestamp unavailable'} s`
+                                  : `${frame.width} × ${frame.height}`}
+                              </figcaption>
+                            </figure>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-1 border-t pt-3" style={{ borderColor: 'var(--vl-border)' }}>
+                      {reverseSearchResult.limitations.map((limitation, index) => (
+                        <p key={`${index}-${limitation}`} className="flex items-start gap-2 text-[10px]" style={{ color: 'var(--vl-text-secondary)' }}>
+                          <AlertTriangle size={12} className="mt-0.5 shrink-0" />{limitation}
+                        </p>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </section>
 
               <section className={`${cardClass} space-y-4`} style={cardStyle}>
@@ -1384,16 +1887,16 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
                 <div className={`${cardClass} space-y-3`} style={cardStyle}>
                   <h2 className="flex items-center gap-2 text-sm font-bold"><Camera size={16} /> Device intelligence</h2>
                   <dl className="grid grid-cols-2 gap-3 text-xs">
-                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Manufacturer</dt><dd>{activeEvidence.metadata.cameraMake || String(getExifToolTag(activeAnalysis?.metadata, 'Make') || '') || 'Not available'}</dd></div>
-                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Camera / device</dt><dd>{activeEvidence.metadata.cameraModel || String(getExifToolTag(activeAnalysis?.metadata, 'Model') || '') || 'Not available'}</dd></div>
-                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Lens</dt><dd>{activeEvidence.metadata.lensModel || String(getExifToolTag(activeAnalysis?.metadata, 'LensModel') || '') || 'Not available'}</dd></div>
-                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Software identifier</dt><dd className="break-words">{activeEvidence.metadata.software || String(getExifToolTag(activeAnalysis?.metadata, 'Software') || '') || 'Not available'}</dd></div>
-                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Dimensions / resolution</dt><dd>{activeEvidence.metadata.dimensions ? `${activeEvidence.metadata.dimensions.width} × ${activeEvidence.metadata.dimensions.height}` : activeEvidence.metadata.videoSpecs?.resolution || serverVideoSummary.resolution || 'Not available'}</dd></div>
-                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Exposure / aperture / ISO</dt><dd>{[activeEvidence.metadata.exposureTime, activeEvidence.metadata.aperture, activeEvidence.metadata.iso && `ISO ${activeEvidence.metadata.iso}`].filter(Boolean).join(' · ') || 'Not available'}</dd></div>
+                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Manufacturer</dt><dd>{activeEvidence.metadata?.cameraMake || String(getExifToolTag(activeAnalysis?.metadata, 'Make') || '') || 'Not available'}</dd></div>
+                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Camera / device</dt><dd>{activeEvidence.metadata?.cameraModel || String(getExifToolTag(activeAnalysis?.metadata, 'Model') || '') || 'Not available'}</dd></div>
+                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Lens</dt><dd>{activeEvidence.metadata?.lensModel || String(getExifToolTag(activeAnalysis?.metadata, 'LensModel') || '') || 'Not available'}</dd></div>
+                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Software identifier</dt><dd className="break-words">{activeEvidence.metadata?.software || String(getExifToolTag(activeAnalysis?.metadata, 'Software') || '') || 'Not available'}</dd></div>
+                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Dimensions / resolution</dt><dd>{activeEvidence.metadata?.dimensions ? `${activeEvidence.metadata?.dimensions.width} × ${activeEvidence.metadata?.dimensions.height}` : activeEvidence.metadata?.videoSpecs?.resolution || serverVideoSummary.resolution || 'Not available'}</dd></div>
+                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Exposure / aperture / ISO</dt><dd>{[activeEvidence.metadata?.exposureTime, activeEvidence.metadata?.aperture, activeEvidence.metadata?.iso && `ISO ${activeEvidence.metadata?.iso}`].filter(Boolean).join(' · ') || 'Not available'}</dd></div>
                     {activeEvidence.mediaType === 'video' && (
                       <>
-                        <div><dt style={{ color: 'var(--vl-text-dim)' }}>Duration</dt><dd>{activeEvidence.metadata.videoSpecs?.durationSec === undefined && serverVideoSummary.durationSec === undefined ? 'Not available (FFprobe not configured)' : `${activeEvidence.metadata.videoSpecs?.durationSec ?? serverVideoSummary.durationSec} s`}</dd></div>
-                        <div><dt style={{ color: 'var(--vl-text-dim)' }}>Codec / frame rate</dt><dd>{[activeEvidence.metadata.videoSpecs?.videoCodec || serverVideoSummary.codec, activeEvidence.metadata.videoSpecs?.frameRateFps && `${activeEvidence.metadata.videoSpecs.frameRateFps} fps`, !activeEvidence.metadata.videoSpecs?.frameRateFps && serverVideoSummary.frameRate && `${serverVideoSummary.frameRate.toFixed(2)} fps`].filter(Boolean).join(' · ') || 'Not available (FFprobe not configured)'}</dd></div>
+                        <div><dt style={{ color: 'var(--vl-text-dim)' }}>Duration</dt><dd>{activeEvidence.metadata?.videoSpecs?.durationSec === undefined && serverVideoSummary.durationSec === undefined ? 'Not available (FFprobe not configured)' : `${activeEvidence.metadata?.videoSpecs?.durationSec ?? serverVideoSummary.durationSec} s`}</dd></div>
+                        <div><dt style={{ color: 'var(--vl-text-dim)' }}>Codec / frame rate</dt><dd>{[activeEvidence.metadata?.videoSpecs?.videoCodec || serverVideoSummary.codec, activeEvidence.metadata?.videoSpecs?.frameRateFps && `${activeEvidence.metadata?.videoSpecs?.frameRateFps} fps`, !activeEvidence.metadata?.videoSpecs?.frameRateFps && serverVideoSummary.frameRate && `${serverVideoSummary.frameRate.toFixed(2)} fps`].filter(Boolean).join(' · ') || 'Not available (FFprobe not configured)'}</dd></div>
                       </>
                     )}
                   </dl>
@@ -1411,8 +1914,8 @@ export const MediaOriginIntelligenceView: React.FC<MediaOriginIntelligenceViewPr
                     </p>
                   </div>
                   <dl className="grid grid-cols-2 gap-3 text-xs">
-                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>EXIF capture time</dt><dd>{formatDate(activeEvidence.metadata.dateTimeOriginal || String(getExifToolTag(activeAnalysis?.metadata, 'DateTimeOriginal') || ''))}</dd></div>
-                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Digitized time</dt><dd>{formatDate(activeEvidence.metadata.dateTimeDigitized || String(getExifToolTag(activeAnalysis?.metadata, 'CreateDate') || ''))}</dd></div>
+                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>EXIF capture time</dt><dd>{formatDate(activeEvidence.metadata?.dateTimeOriginal || String(getExifToolTag(activeAnalysis?.metadata, 'DateTimeOriginal') || ''))}</dd></div>
+                    <div><dt style={{ color: 'var(--vl-text-dim)' }}>Digitized time</dt><dd>{formatDate(activeEvidence.metadata?.dateTimeDigitized || String(getExifToolTag(activeAnalysis?.metadata, 'CreateDate') || ''))}</dd></div>
                     <div className="col-span-2"><dt style={{ color: 'var(--vl-text-dim)' }}>Container/stream timeline</dt><dd>{serverVideoSummary.timestamp ? formatDate(serverVideoSummary.timestamp) : activeEvidence.mediaType === 'video' ? `Not available${activeAnalysis?.ffprobeStatus === 'not_installed' ? ' (ffprobe not installed)' : ''}.` : 'Not applicable for this image.'}</dd></div>
                   </dl>
                   {[...activeIntegrity.warnings, ...activeIntegrity.limitations].map((note, index) => (

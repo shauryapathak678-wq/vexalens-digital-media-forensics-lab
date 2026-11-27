@@ -100,6 +100,13 @@ describe('origin intelligence', () => {
     ).toBe('consistent_with_available_metadata');
   });
 
+  it('handles evidence rows with null metadata without crashing origin analysis', () => {
+    const missingMetadata = Object.assign(item('missing'), { metadata: null });
+    expect(getEmbeddedLocation(missingMetadata)).toBeNull();
+    expect(assessMetadataIntegrity(missingMetadata).status).toBe('insufficient_evidence');
+    expect(compareEvidenceOrigins([missingMetadata, item('other')])).toEqual([]);
+  });
+
   it('flattens grouped fields for searchable metadata presentation', () => {
     expect(flattenMetadata({
       gps: { latitude: 10, longitude: 20 },

@@ -1,5 +1,6 @@
 import {
   MediaType,
+  DetectorSpatialAnalysis,
   NormalizedDetectorOutput,
   MultiModelComparisonSummary,
   AdapterInferenceStatus,
@@ -298,6 +299,24 @@ export class ELAResidualAdapter implements DetectorAdapter {
         ],
         limitations: this.limitations,
         latencyMs: latency,
+        spatialAnalysis: {
+          method: 'ela',
+          reliability: res.reliability,
+          verdict: res.ela_verdict,
+          reliabilityReasons: res.reliability_reasons,
+          regions: res.hotspots.map((hotspot) => ({
+            id: hotspot.id,
+            xPct: hotspot.xPct,
+            yPct: hotspot.yPct,
+            widthPct: hotspot.widthPct,
+            heightPct: hotspot.heightPct,
+            label: hotspot.locationName,
+            areaPct: hotspot.area_pct,
+            meanZ: hotspot.mean_z,
+            peakZ: hotspot.peak_z,
+            description: hotspot.description,
+          })),
+        } satisfies DetectorSpatialAnalysis,
       };
     } catch (err: any) {
       return {

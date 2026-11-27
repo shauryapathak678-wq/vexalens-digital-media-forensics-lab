@@ -14,9 +14,11 @@ export interface DeepSafeModelResult {
   model_version: string;
   status: 'completed' | 'failed' | 'not_configured' | 'unavailable';
   score: number | null;
+  raw_logit: number | null;
+  score_type: string;
   score_meaning: string;
-  threshold: number;
-  classification: 'fake' | 'real' | null;
+  threshold: number | null;
+  classification: null;
   inference_time_seconds: number | null;
   raw_output: unknown;
   error: string | null;
@@ -42,8 +44,8 @@ export interface DeepSafeImageAnalysis {
   ensemble: {
     method: string;
     assessment: DeepSafeAssessment;
-    fake_votes: number;
-    total_votes: number;
+    fake_votes: number | null;
+    total_votes: number | null;
     score: null;
     observations: string[];
   };
@@ -51,6 +53,104 @@ export interface DeepSafeImageAnalysis {
   duration_ms: number;
   analyzed_at: string;
   error_detail: string | null;
+}
+
+export interface DeepSafeVideoFrameInput {
+  frameIndex: number;
+  timeSec: number;
+  dataUrl?: string;
+  sha256: string;
+  status: 'analyzed' | 'skipped' | 'failed';
+}
+
+export const DEEPSAFE_VIDEO_FRAME_LIMIT = 3;
+export const DEEPSAFE_MODEL_VERSION = '1.1.0';
+export const DEEPSAFE_PROVIDER_REVISION = '2285e8aaa30b2df0508d570172643d1cae40703f';
+
+export function formatDeepSafeScore(score: number): string {
+  if (score === 0) return '0';
+  if (Math.abs(score) < 0.001) return score.toExponential();
+  return score.toString();
+}
+
+export function getDeepSafeLogScale(scores: readonly number[]): {
+  minExponent: number;
+  tickValues: number[];
+} {
+  const positiveScores = scores.filter((score) => Number.isFinite(score) && score > 0);
+  const minExponent = positiveScores.length > 0
+    ? Math.min(-6, Math.floor(Math.log10(Math.min(...positiveScores))) - 1)
+    : -6;
+  const exponentStep = Math.max(1, Math.ceil(Math.abs(minExponent) / 4));
+  const tickValues: number[] = [];
+
+  for (let exponent = 0; exponent > minExponent; exponent -= exponentStep) {
+    tickValues.push(10 ** exponent);
+  }
+
+  return { minExponent, tickValues };
+}
+
+export function mapDeepSafeScoreToLogY(
+  score: number,
+  minExponent: number,
+  chartTop: number,
+  chartBottom: number,
+): number {
+  if (!Number.isFinite(score) || score <= 0) return chartBottom;
+  const logScore = Math.log10(Math.min(score, 1));
+  const normalized = (0 - logScore) / (0 - minExponent);
+  return chartTop + Math.max(0, Math.min(1, normalized)) * (chartBottom - chartTop);
+}
+
+export function findReusableDeepSafeAnalysis(
+  analyses: readonly DeepSafeImageAnalysis[],
+  investigationId: string,
+  evidenceId: string,
+  sha256: string,
+): DeepSafeImageAnalysis | null {
+  const expectedHash = sha256.toLowerCase();
+  return analyses.find((analysis) =>
+    analysis.investigation_id === investigationId &&
+    analysis.evidence_id === evidenceId &&
+    analysis.analysis_version === '1.1.0' &&
+    analysis.provider_revision === DEEPSAFE_PROVIDER_REVISION &&
+    analysis.processing_status === 'completed' &&
+    analysis.image.sha256.toLowerCase() === expectedHash &&
+    analysis.models.npr_deepfakedetection.status === 'completed' &&
+    analysis.models.npr_deepfakedetection.model_version === DEEPSAFE_MODEL_VERSION &&
+    analysis.models.npr_deepfakedetection.score !== null &&
+    analysis.models.npr_deepfakedetection.raw_logit !== null &&
+    analysis.models.universalfakedetect.status === 'completed' &&
+    analysis.models.universalfakedetect.model_version === DEEPSAFE_MODEL_VERSION &&
+    analysis.models.universalfakedetect.score !== null &&
+    analysis.models.universalfakedetect.raw_logit !== null,
+  ) || null;
+}
+
+export function selectDeepSafeVideoFrames<T extends DeepSafeVideoFrameInput>(
+  frames: readonly T[],
+  sampleCount = DEEPSAFE_VIDEO_FRAME_LIMIT,
+): T[] {
+  const uniqueFrames = new Map<string, T>();
+  frames.filter(
+    (frame) => frame.status === 'analyzed' && Boolean(frame.dataUrl),
+  ).forEach((frame) => {
+    const hash = frame.sha256.toLowerCase();
+    if (!uniqueFrames.has(hash)) uniqueFrames.set(hash, frame);
+  });
+  const availableFrames = [...uniqueFrames.values()];
+  const requestedCount = Number.isInteger(sampleCount)
+    ? Math.max(1, Math.min(DEEPSAFE_VIDEO_FRAME_LIMIT, sampleCount))
+    : DEEPSAFE_VIDEO_FRAME_LIMIT;
+  if (availableFrames.length <= requestedCount) return availableFrames;
+  if (requestedCount === 1) {
+    return [availableFrames[Math.round((availableFrames.length - 1) / 2)]];
+  }
+
+  return Array.from({ length: requestedCount }, (_, index) =>
+    availableFrames[Math.round((index * (availableFrames.length - 1)) / (requestedCount - 1))],
+  );
 }
 
 export interface DeepSafeModelHealth {
@@ -76,6 +176,8 @@ export class DeepSafeRequestError extends Error {
 }
 
 const MODEL_IDS: DeepSafeModelId[] = ['npr_deepfakedetection', 'universalfakedetect'];
+const DEEPSAFE_AUTH_TIMEOUT_MS = 8_000;
+const DEEPSAFE_ANALYSIS_TIMEOUT_MS = 110_000;
 const ASSESSMENTS: DeepSafeAssessment[] = [
   'possible_ai_generated',
   'non_flagged_consistent',
@@ -111,6 +213,10 @@ function getFiniteNumber(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+function getNullableFiniteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 function normalizeModelResult(value: unknown, expectedId: DeepSafeModelId): DeepSafeModelResult {
   if (!isRecord(value) || value.model_id !== expectedId) {
     throw new Error(`DeepSafe returned an invalid ${expectedId} model result.`);
@@ -120,18 +226,24 @@ function normalizeModelResult(value: unknown, expectedId: DeepSafeModelId): Deep
     throw new Error(`DeepSafe returned an invalid status for ${expectedId}.`);
   }
   const score = value.score;
-  const classification = value.classification;
   if (
     status === 'completed' &&
     (
       typeof score !== 'number' ||
       !Number.isFinite(score) ||
       score < 0 ||
-      score > 1 ||
-      (classification !== 'fake' && classification !== 'real')
+      score > 1
     )
   ) {
-    throw new Error(`DeepSafe returned an invalid score or classification for ${expectedId}.`);
+    throw new Error(`DeepSafe returned an invalid fake-class score for ${expectedId}.`);
+  }
+  const rawLogit = value.raw_logit;
+  if (
+    rawLogit !== undefined &&
+    rawLogit !== null &&
+    (typeof rawLogit !== 'number' || !Number.isFinite(rawLogit))
+  ) {
+    throw new Error(`DeepSafe returned an invalid raw logit for ${expectedId}.`);
   }
   return {
     model_id: expectedId,
@@ -139,9 +251,11 @@ function normalizeModelResult(value: unknown, expectedId: DeepSafeModelId): Deep
     model_version: getString(value.model_version, 'unknown'),
     status,
     score: typeof score === 'number' && Number.isFinite(score) ? score : null,
-    score_meaning: getString(value.score_meaning, 'Uncalibrated model score; not a probability of image origin.'),
-    threshold: getFiniteNumber(value.threshold, 0.5),
-    classification: classification === 'fake' || classification === 'real' ? classification : null,
+    raw_logit: getNullableFiniteNumber(rawLogit),
+    score_type: getString(value.score_type, 'uncalibrated_sigmoid_fake_class_logit'),
+    score_meaning: getString(value.score_meaning, 'Uncalibrated sigmoid-transformed fake-class logit; not a probability of image origin.'),
+    threshold: getNullableFiniteNumber(value.threshold),
+    classification: null,
     inference_time_seconds: getFiniteNumber(value.inference_time_seconds, -1) >= 0
       ? getFiniteNumber(value.inference_time_seconds)
       : null,
@@ -205,8 +319,8 @@ export function parseDeepSafeAnalysis(value: unknown): DeepSafeImageAnalysis {
     ensemble: {
       method: getString(ensemble.method),
       assessment,
-      fake_votes: getFiniteNumber(ensemble.fake_votes),
-      total_votes: getFiniteNumber(ensemble.total_votes),
+      fake_votes: getNullableFiniteNumber(ensemble.fake_votes),
+      total_votes: getNullableFiniteNumber(ensemble.total_votes),
       score: null,
       observations,
     },
@@ -234,11 +348,13 @@ export function createFailedDeepSafeAnalysis(
     npr_deepfakedetection: {
       model_id: 'npr_deepfakedetection',
       model_name: 'NPR Deepfake Detection',
-      model_version: '1.0.0',
+      model_version: DEEPSAFE_MODEL_VERSION,
       status: 'unavailable',
       score: null,
+      raw_logit: null,
+      score_type: 'uncalibrated_sigmoid_fake_class_logit',
       score_meaning: 'No score was returned.',
-      threshold: 0.5,
+      threshold: null,
       classification: null,
       inference_time_seconds: null,
       raw_output: null,
@@ -247,11 +363,13 @@ export function createFailedDeepSafeAnalysis(
     universalfakedetect: {
       model_id: 'universalfakedetect',
       model_name: 'UniversalFakeDetect',
-      model_version: '1.0.0',
+      model_version: DEEPSAFE_MODEL_VERSION,
       status: 'unavailable',
       score: null,
+      raw_logit: null,
+      score_type: 'uncalibrated_sigmoid_fake_class_logit',
       score_meaning: 'No score was returned.',
-      threshold: 0.5,
+      threshold: null,
       classification: null,
       inference_time_seconds: null,
       raw_output: null,
@@ -260,8 +378,8 @@ export function createFailedDeepSafeAnalysis(
   } satisfies Record<DeepSafeModelId, DeepSafeModelResult>;
   return {
     provider: 'DeepSafe',
-    provider_revision: '2285e8aaa30b2df0508d570172643d1cae40703f',
-    analysis_version: '1.0.0',
+    provider_revision: DEEPSAFE_PROVIDER_REVISION,
+    analysis_version: '1.1.0',
     investigation_id: evidence.investigationId,
     evidence_id: evidence.id,
     file_name: evidence.fileName,
@@ -276,10 +394,10 @@ export function createFailedDeepSafeAnalysis(
     },
     models,
     ensemble: {
-      method: 'DeepSafe hard voting; unavailable because no model result was returned.',
+      method: 'No aggregate verdict; inference failed before model results were returned.',
       assessment: 'analysis_failed',
-      fake_votes: 0,
-      total_votes: 0,
+      fake_votes: null,
+      total_votes: null,
       score: null,
       observations: ['No usable model output was returned; image analysis failed.'],
     },
@@ -290,14 +408,53 @@ export function createFailedDeepSafeAnalysis(
   };
 }
 
-async function getAccessToken(): Promise<string> {
+async function getAccessToken(refresh = false): Promise<string> {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase is not configured. Sign-in is required for DeepSafe analysis.');
-  const { data, error } = await client.auth.getSession();
-  if (error || !data.session?.access_token) {
-    throw new Error('Sign in with a Supabase account before running DeepSafe analysis.');
+  const sessionRequest = refresh
+    ? client.auth.refreshSession().then(({ data, error }) => ({ session: data.session, error }))
+    : client.auth.getSession().then(({ data, error }) => ({ session: data.session, error }));
+  const { session, error } = await withTimeout(
+    sessionRequest,
+    DEEPSAFE_AUTH_TIMEOUT_MS,
+    refresh
+      ? 'Refreshing Supabase sign-in timed out. Sign in again and retry.'
+      : 'Checking Supabase sign-in timed out. Check your connection and try again.',
+  );
+  if (error || !session?.access_token) {
+    throw new Error(refresh
+      ? 'Your Supabase session could not be refreshed. Sign in again and retry.'
+      : 'Sign in with a Supabase account before running DeepSafe analysis.');
   }
-  return data.session.access_token;
+  return session.access_token;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timeout);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function fetchWithSupabaseSession(url: string, init: RequestInit): Promise<Response> {
+  const send = async (accessToken: string) => {
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${accessToken}`);
+    return fetch(url, { ...init, headers });
+  };
+
+  const response = await send(await getAccessToken());
+  if (response.status !== 401) return response;
+  return send(await getAccessToken(true));
 }
 
 async function parseResponse(response: Response): Promise<unknown> {
@@ -320,23 +477,142 @@ export async function analyzeDeepSafeEvidence(
   investigationId: string,
   evidenceId: string,
 ): Promise<DeepSafeImageAnalysis> {
-  const accessToken = await getAccessToken();
-  const response = await fetch('/api/forensics/deepsafe-image/analyze', {
+  const response = await fetchWithSupabaseSession('/api/forensics/deepsafe-image/analyze', {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ investigationId, evidenceId }),
-    signal: AbortSignal.timeout(35_000),
+    signal: AbortSignal.timeout(DEEPSAFE_ANALYSIS_TIMEOUT_MS),
   });
   return parseDeepSafeAnalysis(await parseResponse(response));
 }
 
+export async function analyzeDeepSafeVideoFrame(
+  investigationId: string,
+  evidenceId: string,
+  frame: DeepSafeVideoFrameInput,
+): Promise<DeepSafeImageAnalysis> {
+  if (frame.status !== 'analyzed' || !frame.dataUrl) {
+    throw new Error('DeepSafe requires an analyzed video frame image.');
+  }
+  const response = await fetchWithSupabaseSession('/api/forensics/deepsafe-video-frame/analyze', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      investigationId,
+      evidenceId,
+      frameIndex: frame.frameIndex,
+      timeSec: frame.timeSec,
+      frameDataUrl: frame.dataUrl,
+    }),
+    signal: AbortSignal.timeout(DEEPSAFE_ANALYSIS_TIMEOUT_MS),
+  });
+  const analysis = parseDeepSafeAnalysis(await parseResponse(response));
+  if (analysis.image.sha256.toLowerCase() !== frame.sha256.toLowerCase()) {
+    throw new Error('DeepSafe analyzed bytes that do not match the sampled video frame hash.');
+  }
+  return analysis;
+}
+
+export async function analyzeDeepSafeVideoFrames<T extends DeepSafeVideoFrameInput>(
+  investigationId: string,
+  evidenceId: string,
+  frames: readonly T[],
+): Promise<Array<{ frame: T; analysis?: DeepSafeImageAnalysis; error?: string }>> {
+  if (frames.length === 0 || frames.length > DEEPSAFE_VIDEO_FRAME_LIMIT) {
+    throw new Error(`DeepSafe accepts between 1 and ${DEEPSAFE_VIDEO_FRAME_LIMIT} selected video frames.`);
+  }
+  if (frames.some((frame) => frame.status !== 'analyzed' || !frame.dataUrl)) {
+    throw new Error('DeepSafe requires an analyzed JPEG or PNG image for each selected video frame.');
+  }
+
+  const response = await fetchWithSupabaseSession('/api/forensics/deepsafe-video-frame/analyze', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      investigationId,
+      evidenceId,
+      frames: frames.map((frame) => ({
+        frameIndex: frame.frameIndex,
+        timeSec: frame.timeSec,
+        frameDataUrl: frame.dataUrl,
+      })),
+    }),
+    signal: AbortSignal.timeout(frames.length * DEEPSAFE_ANALYSIS_TIMEOUT_MS + 5_000),
+  });
+  let value: unknown;
+  try {
+    value = await parseResponse(response);
+  } catch (error) {
+    if (
+      !(error instanceof DeepSafeRequestError) ||
+      error.status !== 400 ||
+      !/valid video evidence ID and sampled JPEG frame are required/i.test(error.message)
+    ) {
+      throw error;
+    }
+
+    const results: Array<{ frame: T; analysis?: DeepSafeImageAnalysis; error?: string }> = [];
+    for (const [index, frame] of frames.entries()) {
+      try {
+        results.push({
+          frame,
+          analysis: await analyzeDeepSafeVideoFrame(investigationId, evidenceId, frame),
+        });
+      } catch (frameError) {
+        const message = frameError instanceof Error
+          ? frameError.message
+          : 'DeepSafe frame analysis failed.';
+        results.push({
+          frame,
+          error: message,
+        });
+        if (
+          frameError instanceof DeepSafeRequestError &&
+          frameError.status === 400 &&
+          /valid video evidence ID and sampled JPEG frame are required/i.test(frameError.message)
+        ) {
+          results.push(...frames.slice(index + 1).map((remainingFrame) => ({
+            frame: remainingFrame,
+            error: message,
+          })));
+          break;
+        }
+      }
+    }
+    return results;
+  }
+  if (!isRecord(value) || !Array.isArray(value.frames) || value.frames.length !== frames.length) {
+    throw new Error('VexaLens returned an incomplete DeepSafe video-frame batch.');
+  }
+
+  return value.frames.map((item, index) => {
+    const frame = frames[index];
+    if (
+      !isRecord(item) ||
+      item.frame_index !== frame.frameIndex ||
+      item.time_sec !== frame.timeSec
+    ) {
+      throw new Error('VexaLens returned a video-frame result that does not match the request.');
+    }
+    if (typeof item.error === 'string' && item.error) {
+      return { frame, error: item.error };
+    }
+    const analysis = parseDeepSafeAnalysis(item.analysis);
+    if (analysis.image.sha256.toLowerCase() !== frame.sha256.toLowerCase()) {
+      throw new Error('DeepSafe analyzed bytes that do not match a sampled video frame hash.');
+    }
+    return { frame, analysis };
+  });
+}
+
 export async function fetchDeepSafeHealth(): Promise<DeepSafeHealth> {
-  const accessToken = await getAccessToken();
-  const response = await fetch('/api/forensics/deepsafe-image/health', {
-    headers: { Authorization: `Bearer ${accessToken}` },
+  const response = await fetchWithSupabaseSession('/api/forensics/deepsafe-image/health', {
     signal: AbortSignal.timeout(7000),
   });
   const value = await parseResponse(response);

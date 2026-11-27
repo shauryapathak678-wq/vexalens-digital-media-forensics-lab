@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Investigation, EvidenceItem, MediaType } from '@/types/forensics';
-import { calculateEvidenceHashes, formatShortHash } from '@/lib/forensics/crypto';
+import { Investigation, EvidenceItem, EvidenceMetadata, MediaType } from '@/types/forensics';
+import { calculateEvidenceHashes } from '@/lib/forensics/crypto';
 import { extractMediaMetadata } from '@/lib/forensics/metadata';
 import { generateThumbnail, generateVideoThumbnail } from '@/lib/forensics/image';
 import {
@@ -24,9 +24,11 @@ interface EvidenceUploadViewProps {
   onAddEvidence: (
     item: Omit<EvidenceItem, 'id' | 'createdAt'>,
     file: File | Blob,
-    hashesPromise: Promise<{ sha256: string; md5: string }>
+    hashesPromise: Promise<{ sha256: string; md5: string }>,
+    onUploadProgress?: (uploadedBytes: number, totalBytes: number) => void,
   ) => Promise<EvidenceItem>;
   onUpdateEvidenceThumbnail: (id: string, thumbnailUrl: string) => Promise<EvidenceItem>;
+  onUpdateEvidenceMetadata: (id: string, metadata: EvidenceMetadata) => Promise<EvidenceItem>;
   onGoToExamine: (item: EvidenceItem) => void;
 }
 
@@ -35,6 +37,7 @@ export const EvidenceUploadView: React.FC<EvidenceUploadViewProps> = ({
   currentCase,
   onAddEvidence,
   onUpdateEvidenceThumbnail,
+  onUpdateEvidenceMetadata,
   onGoToExamine,
 }) => {
   const [targetCaseId, setTargetCaseId] = useState<string>(
@@ -44,6 +47,8 @@ export const EvidenceUploadView: React.FC<EvidenceUploadViewProps> = ({
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [processingStatus, setProcessingStatus] = useState<string>('');
   const [processingStep, setProcessingStep] = useState<number>(0);
+  const [hashProgress, setHashProgress] = useState<{ processedBytes: number; totalBytes: number } | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{ uploadedBytes: number; totalBytes: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [recentIngested, setRecentIngested] = useState<EvidenceItem | null>(null);
   const [error, setError] = useState<string>('');
@@ -65,11 +70,19 @@ export const EvidenceUploadView: React.FC<EvidenceUploadViewProps> = ({
   }, [currentCase?.id, investigations, targetCaseId]);
 
   const steps = [
-    'Preparing file metadata and file hashes in parallel…',
+    'Preparing the file and calculating integrity hashes…',
     'Uploading original file and computing SHA-256 and MD5…',
     'Registering chain-of-custody log…',
     'Evidence registered.',
   ];
+
+  const formatBytes = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+  const progressPercent = (completed: number, total: number): number =>
+    total === 0 ? 100 : Math.min(100, Math.round((completed / total) * 100));
 
   const processFile = async (file: File | Blob, customName?: string, customIsOriginal?: boolean) => {
     if (!targetCaseId) {
@@ -80,9 +93,11 @@ export const EvidenceUploadView: React.FC<EvidenceUploadViewProps> = ({
     setIsProcessing(true);
     setProcessingStep(0);
     setProcessingStatus(steps[0]);
+    setHashProgress({ processedBytes: 0, totalBytes: file.size });
+    setUploadProgress({ uploadedBytes: 0, totalBytes: file.size });
 
     try {
-      const hashesPromise = calculateEvidenceHashes(file);
+      const hashesPromise = calculateEvidenceHashes(file, setHashProgress);
       const metadataPromise = extractMediaMetadata(file);
       const mime = file.type || 'application/octet-stream';
       let mediaType: MediaType = 'other';
@@ -100,7 +115,6 @@ export const EvidenceUploadView: React.FC<EvidenceUploadViewProps> = ({
       const videoThumbnailPromise = mediaType === 'video' ? generateVideoThumbnail(file) : null;
       setProcessingStep(1);
       setProcessingStatus(steps[1]);
-      const metadata = await metadataPromise;
 
       const previewUrl = URL.createObjectURL(file);
       const thumbnailUrl = mediaType === 'image' ? await generateThumbnail(file) : null;
@@ -122,22 +136,34 @@ export const EvidenceUploadView: React.FC<EvidenceUploadViewProps> = ({
         thumbnailUrl: thumbnailUrl || undefined,
         isOriginal: customIsOriginal !== undefined ? customIsOriginal : isOriginal,
         verified: false,
-        metadata,
+        metadata: { fileSizeBytes: file.size, fileFormat: mime },
       };
 
-      const savedItem = await onAddEvidence(newItem, file, hashesPromise);
+      const savedItem = await onAddEvidence(newItem, file, hashesPromise, (uploadedBytes, totalBytes) => {
+        setUploadProgress({ uploadedBytes, totalBytes });
+      });
       setProcessingStep(3);
       setProcessingStatus(steps[3]);
       setRecentIngested(savedItem);
+      void metadataPromise
+        .then((metadata) => onUpdateEvidenceMetadata(savedItem.id, metadata))
+        .then((updatedItem) => {
+          setRecentIngested((current) => current?.id === updatedItem.id ? updatedItem : current);
+        })
+        .catch((metadataError: unknown) => {
+          setError(`Evidence uploaded, but detailed metadata could not be saved: ${metadataError instanceof Error ? metadataError.message : 'Metadata extraction failed.'}`);
+        });
       if (videoThumbnailPromise) {
         void videoThumbnailPromise.then(async (videoThumbnail) => {
           if (!videoThumbnail) return;
           try {
             const updatedItem = await onUpdateEvidenceThumbnail(savedItem.id, videoThumbnail);
-            setRecentIngested(updatedItem);
+            setRecentIngested((current) => current?.id === updatedItem.id ? updatedItem : current);
           } catch (error) {
             setError(`Evidence uploaded, but its video preview frame could not be saved: ${error instanceof Error ? error.message : 'Unknown error'}`);
           }
+        }).catch((thumbnailError: unknown) => {
+          setError(`Evidence uploaded, but its video preview frame could not be created: ${thumbnailError instanceof Error ? thumbnailError.message : 'Video thumbnail generation failed.'}`);
         });
       }
     } catch (err: any) {
@@ -306,8 +332,50 @@ export const EvidenceUploadView: React.FC<EvidenceUploadViewProps> = ({
               ))}
             </div>
             <p className="text-xs" style={{ color: 'var(--vl-text-dim)' }}>
-              Executing cryptographic routines…
+              {`Integrity hash: ${hashProgress ? `${progressPercent(hashProgress.processedBytes, hashProgress.totalBytes)}%` : 'starting'} · Upload: ${uploadProgress ? `${progressPercent(uploadProgress.uploadedBytes, uploadProgress.totalBytes)}%` : 'starting'}`}
             </p>
+            <div className="space-y-2 text-left">
+              <div>
+                <div className="flex justify-between text-[10px] mb-1" style={{ color: 'var(--vl-text-dim)' }}>
+                  <span>File integrity hash</span>
+                  <span>{hashProgress ? `${formatBytes(hashProgress.processedBytes)} / ${formatBytes(hashProgress.totalBytes)}` : 'Starting…'}</span>
+                </div>
+                <div className="h-1 rounded-full overflow-hidden" style={{ background: 'var(--vl-border)' }}>
+                  <div
+                    className="h-full transition-[width] duration-150"
+                    role="progressbar"
+                    aria-label="File integrity hashing progress"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={hashProgress ? progressPercent(hashProgress.processedBytes, hashProgress.totalBytes) : 0}
+                    style={{
+                      width: `${hashProgress ? progressPercent(hashProgress.processedBytes, hashProgress.totalBytes) : 0}%`,
+                      background: 'var(--vl-electric-blue)',
+                    }}
+                  />
+                </div>
+              </div>
+              <div>
+                <div className="flex justify-between text-[10px] mb-1" style={{ color: 'var(--vl-text-dim)' }}>
+                  <span>Upload</span>
+                  <span>{uploadProgress ? `${formatBytes(uploadProgress.uploadedBytes)} / ${formatBytes(uploadProgress.totalBytes)}` : 'Starting…'}</span>
+                </div>
+                <div className="h-1 rounded-full overflow-hidden" style={{ background: 'var(--vl-border)' }}>
+                  <div
+                    className="h-full transition-[width] duration-150"
+                    role="progressbar"
+                    aria-label="Evidence upload progress"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={uploadProgress ? progressPercent(uploadProgress.uploadedBytes, uploadProgress.totalBytes) : 0}
+                    style={{
+                      width: `${uploadProgress ? progressPercent(uploadProgress.uploadedBytes, uploadProgress.totalBytes) : 0}%`,
+                      background: 'var(--vl-ice-cyan)',
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
           </div>
         ) : (
           <>

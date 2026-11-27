@@ -35,6 +35,8 @@ import {
   type BackendScreenshotAnalysis,
 } from './server/screenshotForensics';
 import { runEmailVerifier } from './server/emailVerifier';
+import { decodeDeepSafeVideoFrameDataUrl } from './server/deepsafeVideoFrames';
+import { registerImageTraceProxy } from './server/imageTraceProxy';
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
@@ -43,9 +45,18 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const port = parseInt(process.env.PORT || '3000', 10);
 const AIORNOT_MAX_AUDIO_BYTES = 50 * 1024 * 1024;
+const CCTV_MAX_VIDEO_BYTES = 128 * 1024 * 1024;
+const CCTV_ANALYSIS_TIMEOUT_MS = 14_000;
+const SYNCNET_MAX_VIDEO_BYTES = 128 * 1024 * 1024;
+const SYNCNET_HEALTH_TIMEOUT_MS = 5_000;
+const SYNCNET_ANALYSIS_TIMEOUT_MS = 16 * 60 * 1000;
+const GENCONVIT_MAX_VIDEO_BYTES = 128 * 1024 * 1024;
+const GENCONVIT_ANALYSIS_TIMEOUT_MS = 90_000;
 const TRUTHSCAN_VIDEO_MAX_BYTES = 100 * 1024 * 1024;
 const CONTRASTIVE_DEEPFAKE_MAX_BYTES = 25 * 1024 * 1024;
 const DEEPSAFE_IMAGE_MAX_BYTES = 25 * 1024 * 1024;
+const DEEPSAFE_VIDEO_FRAME_MAX_BYTES = 10 * 1024 * 1024;
+const DEEPSAFE_VIDEO_FRAME_LIMIT = 3;
 const DEEPSAFE_IMAGE_SERVICE_URL = (process.env.DEEPSAFE_IMAGE_SERVICE_URL || '').trim().replace(/\/+$/, '');
 const DEEPSAFE_IMAGE_SERVICE_TOKEN = (process.env.DEEPSAFE_IMAGE_SERVICE_TOKEN || '').trim();
 const configuredDeepSafeImageTimeoutMs = Number(process.env.DEEPSAFE_IMAGE_TIMEOUT_MS || 30_000);
@@ -64,6 +75,197 @@ const activeDeepSafeImageAnalyses = new Set<string>();
 // Increase JSON payload limit for high-resolution forensic images & audio buffers
 app.use(express.json({ limit: '60mb' }));
 app.use(express.urlencoded({ extended: true, limit: '60mb' }));
+registerImageTraceProxy(app);
+
+async function proxyLocalModelRequest(
+  res: Response,
+  serviceName: 'SyncNet' | 'GenConViT',
+  endpoint: string,
+  requestInit: RequestInit = {},
+  timeoutMs = SYNCNET_HEALTH_TIMEOUT_MS,
+): Promise<Response> {
+  try {
+    const backendResponse = await fetch(`http://127.0.0.1:8000${endpoint}`, {
+      ...requestInit,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const responseBody = await backendResponse.text();
+    res.status(backendResponse.status);
+    res.setHeader('Content-Type', backendResponse.headers.get('content-type') || 'application/json');
+    return res.send(responseBody);
+  } catch (error) {
+    const timedOut = error instanceof Error && error.name === 'TimeoutError';
+    return res.status(timedOut ? 504 : 503).json({
+      error: timedOut
+        ? `The local ${serviceName} service timed out.`
+        : `The local ${serviceName} service is unavailable. Start it with npm run dev.`,
+    });
+  }
+}
+
+app.get('/api/lipsync/syncnet/health', (_req: Request, res: Response) =>
+  proxyLocalModelRequest(res, 'SyncNet', '/api/syncnet/health'),
+);
+
+app.get('/api/lipsync/genconvit/health', (_req: Request, res: Response) =>
+  proxyLocalModelRequest(res, 'GenConViT', '/api/genconvit/health'),
+);
+
+app.post(
+  '/api/lipsync/syncnet/analyze',
+  express.raw({ type: 'application/octet-stream', limit: SYNCNET_MAX_VIDEO_BYTES }),
+  async (req: Request, res: Response) => {
+    if (!req.is('application/octet-stream')) {
+      return res.status(415).json({ error: 'The video must be sent as application/octet-stream.' });
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'Choose a non-empty video.' });
+    }
+    if (req.body.length > SYNCNET_MAX_VIDEO_BYTES) {
+      return res.status(413).json({ error: 'SyncNet accepts videos up to 128 MB.' });
+    }
+
+    const evidenceSha256 = typeof req.headers['x-evidence-sha256'] === 'string'
+      ? req.headers['x-evidence-sha256']
+      : '';
+    if (!/^[a-f0-9]{64}$/i.test(evidenceSha256)) {
+      return res.status(400).json({ error: 'A valid evidence SHA-256 is required.' });
+    }
+
+    const extension = typeof req.headers['x-file-extension'] === 'string'
+      ? req.headers['x-file-extension'].toLowerCase()
+      : '';
+    if (!['.avi', '.m4v', '.mkv', '.mov', '.mp4', '.webm'].includes(extension)) {
+      return res.status(415).json({ error: 'Choose a supported video file.' });
+    }
+
+    return proxyLocalModelRequest(
+      res,
+      'SyncNet',
+      '/api/syncnet/analyze',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Evidence-Sha256': evidenceSha256,
+          'X-File-Extension': extension,
+        },
+        body: new Blob([new Uint8Array(req.body)], { type: 'application/octet-stream' }),
+      },
+      SYNCNET_ANALYSIS_TIMEOUT_MS,
+    );
+  },
+);
+
+app.post(
+  '/api/lipsync/genconvit/analyze',
+  express.raw({ type: 'application/octet-stream', limit: GENCONVIT_MAX_VIDEO_BYTES }),
+  async (req: Request, res: Response) => {
+    if (!req.is('application/octet-stream')) {
+      return res.status(415).json({ error: 'The video must be sent as application/octet-stream.' });
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'Choose a non-empty video.' });
+    }
+    if (req.body.length > GENCONVIT_MAX_VIDEO_BYTES) {
+      return res.status(413).json({ error: 'GenConViT accepts videos up to 128 MB.' });
+    }
+
+    const evidenceSha256 = typeof req.headers['x-evidence-sha256'] === 'string'
+      ? req.headers['x-evidence-sha256']
+      : '';
+    if (!/^[a-f0-9]{64}$/i.test(evidenceSha256)) {
+      return res.status(400).json({ error: 'A valid evidence SHA-256 is required.' });
+    }
+
+    const extension = typeof req.headers['x-file-extension'] === 'string'
+      ? req.headers['x-file-extension'].toLowerCase()
+      : '';
+    if (!['.avi', '.m4v', '.mkv', '.mov', '.mp4', '.webm'].includes(extension)) {
+      return res.status(415).json({ error: 'Choose a supported video file.' });
+    }
+
+    const analysisMode = typeof req.headers['x-analysis-mode'] === 'string'
+      ? req.headers['x-analysis-mode'].toLowerCase()
+      : 'rapid';
+    if (analysisMode !== 'rapid') {
+      return res.status(400).json({
+        error: 'Only the time-bounded rapid GenConViT screen is available.',
+      });
+    }
+
+    return proxyLocalModelRequest(
+      res,
+      'GenConViT',
+      '/api/genconvit/analyze',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Evidence-Sha256': evidenceSha256,
+          'X-File-Extension': extension,
+          'X-Analysis-Mode': analysisMode,
+        },
+        body: new Blob([new Uint8Array(req.body)], { type: 'application/octet-stream' }),
+      },
+      GENCONVIT_ANALYSIS_TIMEOUT_MS,
+    );
+  },
+);
+
+app.post(
+  '/api/forensics/cctv/analyze',
+  express.raw({ type: 'application/octet-stream', limit: CCTV_MAX_VIDEO_BYTES }),
+  async (req: Request, res: Response) => {
+    if (!req.is('application/octet-stream')) {
+      return res.status(415).json({ error: 'The video must be sent as application/octet-stream.' });
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'Choose a non-empty CCTV video.' });
+    }
+    if (req.body.length > CCTV_MAX_VIDEO_BYTES) {
+      return res.status(413).json({ error: 'CCTV analysis accepts videos up to 128 MB.' });
+    }
+
+    const evidenceSha256 = typeof req.headers['x-evidence-sha256'] === 'string'
+      ? req.headers['x-evidence-sha256']
+      : '';
+    if (!/^[a-f0-9]{64}$/i.test(evidenceSha256)) {
+      return res.status(400).json({ error: 'A valid evidence SHA-256 is required.' });
+    }
+
+    const extension = typeof req.headers['x-file-extension'] === 'string'
+      ? req.headers['x-file-extension'].toLowerCase()
+      : '';
+    if (!['.avi', '.m4v', '.mkv', '.mov', '.mp4', '.webm'].includes(extension)) {
+      return res.status(415).json({ error: 'Choose a supported CCTV video file.' });
+    }
+
+    try {
+      const backendResponse = await fetch('http://127.0.0.1:8000/api/cctv/analyze', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Evidence-Sha256': evidenceSha256,
+          'X-File-Extension': extension,
+        },
+        body: new Blob([new Uint8Array(req.body)], { type: 'application/octet-stream' }),
+        signal: AbortSignal.timeout(CCTV_ANALYSIS_TIMEOUT_MS),
+      });
+      const responseBody = await backendResponse.text();
+      res.status(backendResponse.status);
+      res.setHeader('Content-Type', backendResponse.headers.get('content-type') || 'application/json');
+      return res.send(responseBody);
+    } catch (error) {
+      const timedOut = error instanceof Error && error.name === 'TimeoutError';
+      return res.status(timedOut ? 504 : 503).json({
+        error: timedOut
+          ? 'CCTV analysis exceeded the 15-second limit. Try a shorter video.'
+          : 'The local CCTV analysis service is unavailable.',
+      });
+    }
+  },
+);
 
 // API credentials belong in the server environment, never in source control.
 const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_CLOUD_VISION_API_KEY;
@@ -4142,6 +4344,221 @@ app.post(
   },
 );
 
+app.post(
+  '/api/forensics/deepsafe-video-frame/analyze',
+  async (req: Request, res: Response) => {
+    const owner = await getScreenshotAnalysisOwner(req);
+    if ('status' in owner) return res.status(owner.status).json({ error: owner.error });
+    if (!owner.userId) {
+      return res.status(503).json({ error: 'Supabase authentication is required for DeepSafe video analysis.' });
+    }
+    if (!DEEPSAFE_IMAGE_SERVICE_URL || DEEPSAFE_IMAGE_SERVICE_TOKEN.length < 32) {
+      return res.status(503).json({ error: 'The private DeepSafe image inference service is not configured.' });
+    }
+
+    const body = req.body as {
+      investigationId?: unknown;
+      evidenceId?: unknown;
+      frames?: unknown;
+      frameIndex?: unknown;
+      timeSec?: unknown;
+      frameDataUrl?: unknown;
+    };
+    const { investigationId, evidenceId } = body;
+    if (
+      typeof investigationId !== 'string' ||
+      typeof evidenceId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(investigationId) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(evidenceId)
+    ) {
+      return res.status(400).json({ error: 'A valid investigation ID and video evidence ID are required.' });
+    }
+
+    const isBatch = Array.isArray(body.frames);
+    const rawFrames: unknown[] = isBatch
+      ? body.frames as unknown[]
+      : [body];
+    if (rawFrames.length < 1 || rawFrames.length > DEEPSAFE_VIDEO_FRAME_LIMIT) {
+      return res.status(400).json({ error: `Select between 1 and ${DEEPSAFE_VIDEO_FRAME_LIMIT} video frames.` });
+    }
+
+    const frames: Array<{
+      frameIndex: number;
+      timeSec: number;
+      bytes: Buffer;
+      mimeType: 'image/jpeg' | 'image/png';
+      sha256: string;
+    }> = [];
+    for (const rawFrame of rawFrames) {
+      if (!rawFrame || typeof rawFrame !== 'object') {
+        return res.status(400).json({ error: 'Each selected video frame must contain valid frame metadata and a JPEG image.' });
+      }
+      const frame = rawFrame as {
+        frameIndex?: unknown;
+        timeSec?: unknown;
+        frameDataUrl?: unknown;
+      };
+      if (
+        !Number.isSafeInteger(frame.frameIndex) ||
+        (frame.frameIndex as number) < 1 ||
+        typeof frame.timeSec !== 'number' ||
+        !Number.isFinite(frame.timeSec) ||
+        frame.timeSec < 0 ||
+        typeof frame.frameDataUrl !== 'string'
+      ) {
+        return res.status(400).json({ error: 'Each selected video frame must include a valid frame number, timestamp, and JPEG.' });
+      }
+      let decodedFrame;
+      try {
+        decodedFrame = decodeDeepSafeVideoFrameDataUrl(frame.frameDataUrl, DEEPSAFE_VIDEO_FRAME_MAX_BYTES);
+      } catch (error) {
+        return res.status(400).json({
+          error: error instanceof Error ? error.message : 'The selected video frame is invalid.',
+        });
+      }
+      frames.push({
+        frameIndex: frame.frameIndex as number,
+        timeSec: frame.timeSec,
+        bytes: decodedFrame.bytes,
+        mimeType: decodedFrame.mimeType,
+        sha256: crypto.createHash('sha256').update(decodedFrame.bytes).digest('hex'),
+      });
+    }
+
+    const activeKey = `${owner.userId}:${evidenceId}`;
+    if (activeDeepSafeImageAnalyses.has(activeKey)) {
+      return res.status(409).json({ error: 'A DeepSafe analysis for this evidence is already running.' });
+    }
+    activeDeepSafeImageAnalyses.add(activeKey);
+
+    try {
+      const accessToken = req.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
+      if (!accessToken) return res.status(401).json({ error: 'Sign in to analyze video evidence.' });
+
+      const scopedClient = createClient(supabaseUrl, supabasePublishableKey, {
+        global: { headers: { Authorization: `Bearer ${accessToken}` } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: evidence, error: evidenceError } = await scopedClient
+        .from('evidence_items')
+        .select('id, investigation_id, file_name, media_type')
+        .eq('id', evidenceId)
+        .eq('investigation_id', investigationId)
+        .maybeSingle();
+      if (evidenceError) {
+        console.error('[deepsafe-video] Evidence authorization query failed:', evidenceError.message);
+        return res.status(502).json({ error: 'The video evidence could not be verified.' });
+      }
+      if (!evidence) {
+        return res.status(404).json({ error: 'The video evidence was not found in this investigation or is not accessible.' });
+      }
+      if (evidence.media_type !== 'video') {
+        return res.status(415).json({ error: 'DeepSafe keyframe analysis only accepts frames from video evidence.' });
+      }
+
+      const results: Array<{
+        frame_index: number;
+        time_sec: number;
+        analysis?: Record<string, unknown>;
+        error?: string;
+      }> = [];
+      for (const frame of frames) {
+        try {
+          const form = new FormData();
+          form.append(
+            'file',
+            new Blob([new Uint8Array(frame.bytes)], { type: frame.mimeType }),
+            `frame-${frame.frameIndex}.${frame.mimeType === 'image/png' ? 'png' : 'jpg'}`,
+          );
+          const response = await fetch(`${DEEPSAFE_IMAGE_SERVICE_URL}/v1/analyze`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${DEEPSAFE_IMAGE_SERVICE_TOKEN}` },
+            body: form,
+            signal: AbortSignal.timeout(DEEPSAFE_IMAGE_TIMEOUT_MS),
+          });
+          let payload: unknown;
+          try {
+            payload = await response.json();
+          } catch {
+            results.push({
+              frame_index: frame.frameIndex,
+              time_sec: frame.timeSec,
+              error: 'The DeepSafe inference service returned an unreadable response.',
+            });
+            continue;
+          }
+          if (!response.ok) {
+            const detail = payload && typeof payload === 'object' && 'detail' in payload
+              ? (payload as { detail?: unknown }).detail
+              : null;
+            results.push({
+              frame_index: frame.frameIndex,
+              time_sec: frame.timeSec,
+              error: typeof detail === 'string'
+                ? detail
+                : `The DeepSafe inference service failed (HTTP ${response.status}).`,
+            });
+            continue;
+          }
+          const image = payload && typeof payload === 'object' && 'image' in payload
+            ? payload.image
+            : null;
+          if (
+            !payload ||
+            typeof payload !== 'object' ||
+            !image ||
+            typeof image !== 'object' ||
+            !('sha256' in image) ||
+            image.sha256 !== frame.sha256
+          ) {
+            results.push({
+              frame_index: frame.frameIndex,
+              time_sec: frame.timeSec,
+              error: 'DeepSafe did not verify the selected frame image hash.',
+            });
+            continue;
+          }
+          results.push({
+            frame_index: frame.frameIndex,
+            time_sec: frame.timeSec,
+            analysis: {
+              ...(payload as Record<string, unknown>),
+              investigation_id: investigationId,
+              evidence_id: evidenceId,
+              file_name: evidence.file_name,
+              mime_type: frame.mimeType,
+              file_size: frame.bytes.length,
+            },
+          });
+        } catch (error) {
+          const timedOut = error instanceof Error && error.name === 'TimeoutError';
+          results.push({
+            frame_index: frame.frameIndex,
+            time_sec: frame.timeSec,
+            error: timedOut
+              ? 'DeepSafe frame analysis timed out. Confirm both models are loaded and retry.'
+              : 'DeepSafe could not analyze this sampled frame.',
+          });
+        }
+      }
+
+      if (!isBatch) {
+        const [result] = results;
+        if (result.error) {
+          return res.status(502).json({ error: result.error });
+        }
+        return res.json(result.analysis);
+      }
+      return res.json({ frames: results });
+    } catch (error) {
+      console.error('[deepsafe-video] Frame analysis failed:', error instanceof Error ? error.message : 'Unknown error');
+      return res.status(502).json({ error: 'DeepSafe video-frame analysis could not be completed.' });
+    } finally {
+      activeDeepSafeImageAnalyses.delete(activeKey);
+    }
+  },
+);
+
 app.get('/api/forensics/deepsafe-image/health', async (req: Request, res: Response) => {
   const owner = await getScreenshotAnalysisOwner(req);
   if ('status' in owner) return res.status(owner.status).json({ error: owner.error });
@@ -4220,6 +4637,104 @@ app.post(
         error: timedOut
           ? 'Local deepfake analysis timed out. The model may still be downloading; try again.'
           : 'The local Python backend is unavailable. Start it and try again.',
+      });
+    }
+  },
+);
+
+// Offline AI Image Attribution Forensic Service
+const AI_ATTRIBUTION_MAX_BYTES = 25 * 1024 * 1024;
+
+app.post(
+  '/api/forensics/ai-attribution',
+  express.raw({ type: ['application/octet-stream', 'image/*'], limit: AI_ATTRIBUTION_MAX_BYTES }),
+  async (req: Request, res: Response) => {
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'Upload a valid image for AI attribution analysis.' });
+    }
+
+    try {
+      const os = await import('os');
+      const fs = await import('fs/promises');
+      const pathModule = await import('path');
+      const { spawn } = await import('child_process');
+
+      const tempDir = os.tmpdir();
+      const tempFile = pathModule.join(tempDir, `attr_${Date.now()}_${Math.random().toString(36).substring(2, 8)}.tmp`);
+      await fs.writeFile(tempFile, req.body);
+
+      const venvPy = pathModule.join(process.cwd(), 'ai-image-attribution', '.venv', 'Scripts', 'python.exe');
+      const scriptPath = pathModule.join(process.cwd(), 'ai-image-attribution', 'attribution.py');
+
+      let pythonExe = 'python';
+      try {
+        await fs.access(venvPy);
+        pythonExe = venvPy;
+      } catch {
+        // fallback to system python
+      }
+
+      const env = {
+        ...process.env,
+        PYTHONDONTWRITEBYTECODE: '1',
+        PYTHONUNBUFFERED: '1',
+      };
+      const child = spawn(pythonExe, [scriptPath, tempFile, '--json'], { env });
+      let stdout = '';
+      let stderr = '';
+
+      child.stdout.on('data', (d) => { stdout += d.toString(); });
+      child.stderr.on('data', (d) => { stderr += d.toString(); });
+
+      let timedOut = false;
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        try { child.kill(); } catch {}
+      }, 38_000);
+
+      const exitCode = await new Promise<number>((resolve) => {
+        child.on('close', (code) => {
+          clearTimeout(timeoutTimer);
+          resolve(code ?? 1);
+        });
+        child.on('error', () => {
+          clearTimeout(timeoutTimer);
+          resolve(1);
+        });
+      });
+
+      try {
+        await fs.unlink(tempFile);
+      } catch {
+        // ignore unlink error
+      }
+
+      if (timedOut) {
+        return res.status(504).json({
+          error: 'AI attribution scan exceeded the 35-second time limit.',
+        });
+      }
+
+      if (exitCode !== 0) {
+        return res.status(500).json({
+          error: `Attribution tool failed with exit code ${exitCode}`,
+          detail: stderr || stdout,
+        });
+      }
+
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        return res.json(parsed);
+      } catch {
+        return res.status(502).json({
+          error: 'The attribution service returned an unreadable response.',
+          detail: stdout,
+        });
+      }
+    } catch (err) {
+      console.error('[ai-attribution] Analysis failed:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unknown attribution error',
       });
     }
   },

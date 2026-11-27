@@ -614,6 +614,27 @@ export type AdapterInferenceStatus =
   | 'inconclusive'
   | 'timeout';
 
+export interface DetectorSpatialRegion {
+  id: string;
+  xPct: number;
+  yPct: number;
+  widthPct: number;
+  heightPct: number;
+  label: string;
+  areaPct: number;
+  meanZ: number;
+  peakZ: number;
+  description: string;
+}
+
+export interface DetectorSpatialAnalysis {
+  method: 'ela';
+  reliability: 'high' | 'medium' | 'low';
+  verdict: 'no_local_edits_detected' | 'possible_local_edit' | 'global_recompression' | 'not_reliable';
+  reliabilityReasons: string[];
+  regions: DetectorSpatialRegion[];
+}
+
 export interface NormalizedDetectorOutput {
   adapterId: string;
   adapterName: string;
@@ -628,6 +649,7 @@ export interface NormalizedDetectorOutput {
   limitations: string[];
   latencyMs: number;
   errorMessage?: string;
+  spatialAnalysis?: DetectorSpatialAnalysis;
 }
 
 export interface MultiModelComparisonSummary {

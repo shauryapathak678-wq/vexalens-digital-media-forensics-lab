@@ -55,7 +55,7 @@ export function isAnalysisForEvidence(
 }
 
 export function getEmbeddedLocation(item: EvidenceItem): OriginLocation | null {
-  const gps = item.metadata.gps;
+  const gps = item.metadata?.gps;
   const latitude = gps?.latitude;
   const longitude = gps?.longitude;
   if (
@@ -159,11 +159,11 @@ function normalized(value: unknown): string {
 export function compareEvidenceOrigins(items: EvidenceItem[]): OriginRelation[] {
   const relations: OriginRelation[] = [];
   const fields: Array<[string, (item: EvidenceItem) => unknown]> = [
-    ['camera make', (item) => item.metadata.cameraMake],
-    ['camera model', (item) => item.metadata.cameraModel],
-    ['lens model', (item) => item.metadata.lensModel],
-    ['software identifier', (item) => item.metadata.software],
-    ['capture timestamp', (item) => item.metadata.dateTimeOriginal],
+    ['camera make', (item) => item.metadata?.cameraMake],
+    ['camera model', (item) => item.metadata?.cameraModel],
+    ['lens model', (item) => item.metadata?.lensModel],
+    ['software identifier', (item) => item.metadata?.software],
+    ['capture timestamp', (item) => item.metadata?.dateTimeOriginal],
   ];
 
   for (let left = 0; left < items.length; left += 1) {
@@ -206,11 +206,12 @@ export function compareEvidenceOrigins(items: EvidenceItem[]): OriginRelation[] 
 }
 
 export function assessMetadataIntegrity(item: EvidenceItem): MetadataIntegrityAssessment {
-  const warnings = [...(item.metadata.inconsistenciesDetected || [])];
-  const limitations = [...(item.metadata.missingMetadataNotices || [])];
-  if (item.metadata.verifiedEditingArtifacts?.length) {
+  const metadata = item.metadata;
+  const warnings = [...(metadata?.inconsistenciesDetected || [])];
+  const limitations = [...(metadata?.missingMetadataNotices || [])];
+  if (metadata?.verifiedEditingArtifacts?.length) {
     limitations.push(
-      `Editing software is recorded in metadata: ${item.metadata.verifiedEditingArtifacts.join('; ')}. This alone does not establish when, why, or whether the media was materially altered.`
+      `Editing software is recorded in metadata: ${metadata.verifiedEditingArtifacts.join('; ')}. This alone does not establish when, why, or whether the media was materially altered.`
     );
   }
 
@@ -218,11 +219,11 @@ export function assessMetadataIntegrity(item: EvidenceItem): MetadataIntegrityAs
     return { status: 'inconsistencies_detected', warnings, limitations };
   }
   if (
-    item.metadata.cameraMake ||
-    item.metadata.cameraModel ||
-    item.metadata.dateTimeOriginal ||
-    item.metadata.software ||
-    item.metadata.gps
+    metadata?.cameraMake ||
+    metadata?.cameraModel ||
+    metadata?.dateTimeOriginal ||
+    metadata?.software ||
+    metadata?.gps
   ) {
     return {
       status: 'consistent_with_available_metadata',

@@ -3,13 +3,72 @@ VexaLens Forensic FastAPI Server
 Exposes Error Level Analysis (ELA) endpoints powered by Pillow and NumPy.
 """
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body, Header, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from fastapi.responses import HTMLResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from typing import Optional, Literal
 import base64
+import hashlib
+import hmac
+import json
+import re
+import asyncio
+import logging
+import tempfile
+from pathlib import Path
+from backend.syncnet_service import (
+    SyncNetInferenceError,
+    SyncNetInputError,
+    SyncNetNotConfiguredError,
+    analyze_syncnet_video,
+    get_syncnet_status,
+)
+from backend.cctv_detector import analyze_video as analyze_cctv_video
+from backend.genconvit_service import (
+    GenConViTInferenceError,
+    GenConViTInputError,
+    GenConViTNotConfiguredError,
+    analyze_genconvit_fast_video,
+    analyze_genconvit_video,
+    get_genconvit_status,
+    warm_genconvit_fast_model,
+)
 from backend.ela_engine import perform_ela, ChannelMode
+from backend.reverse_media_fingerprint import (
+    MAX_MEDIA_BYTES as REVERSE_MEDIA_MAX_BYTES,
+    ReverseMediaInputError,
+    fingerprint_reverse_media,
+)
+from backend.video_genealogy import (
+    MAX_MEDIA_COUNT as VIDEO_GENEALOGY_MAX_MEDIA_COUNT,
+    MAX_VIDEO_BYTES as VIDEO_GENEALOGY_MAX_VIDEO_BYTES,
+    SUPPORTED_HASH_BITS as VIDEO_GENEALOGY_SUPPORTED_HASH_BITS,
+    SUPPORTED_VIDEO_EXTENSIONS as VIDEO_GENEALOGY_VIDEO_EXTENSIONS,
+    VideoGenealogyInputError,
+    analyze_video_set,
+    persist_video_genealogy_analysis,
+)
+from backend.image_trace import (
+    MAX_IMAGE_BYTES as IMAGE_TRACE_MAX_IMAGE_BYTES,
+    MAX_KNOWN_LINKS as IMAGE_TRACE_MAX_KNOWN_LINKS,
+    SUPPORTED_ENGINES as IMAGE_TRACE_SUPPORTED_ENGINES,
+    ImageTraceInputError,
+    UnsafeImageUrlError,
+    analyze_image_trace,
+    decode_image,
+    normalize_result_url,
+    scan_known_links,
+    _is_search_engine_results_page,
+    _resolve_public_url,
+    _resolve_case_id,
+    stream_image_trace,
+    get_search_record,
+    list_search_records,
+    render_case_report,
+    verify_search_log,
+)
 
 app = FastAPI(
     title="VexaLens Forensic ELA API",
@@ -24,6 +83,565 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+SYNCNET_MAX_VIDEO_BYTES = 128 * 1024 * 1024
+SYNCNET_ALLOWED_VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
+CCTV_MAX_VIDEO_BYTES = 128 * 1024 * 1024
+CCTV_ALLOWED_VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
+VIDEO_GENEALOGY_MAX_TOTAL_UPLOAD_BYTES = 512 * 1024 * 1024
+GENCONVIT_MAX_VIDEO_BYTES = 128 * 1024 * 1024
+GENCONVIT_ALLOWED_VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
+logger = logging.getLogger(__name__)
+_GENCONVIT_WARMUP_TASK: asyncio.Task | None = None
+
+
+@app.on_event("startup")
+async def warm_genconvit_rapid_screen():
+    global _GENCONVIT_WARMUP_TASK
+
+    async def warm_model():
+        try:
+            await run_in_threadpool(warm_genconvit_fast_model)
+        except (GenConViTInferenceError, GenConViTNotConfiguredError) as exc:
+            logger.warning("GenConViT rapid mode is unavailable: %s", exc)
+
+    _GENCONVIT_WARMUP_TASK = asyncio.create_task(warm_model())
+
+
+@app.get("/", response_class=HTMLResponse)
+def image_trace_home():
+    page_path = Path(__file__).resolve().parent.parent / "public" / "image-trace.html"
+    try:
+        page = page_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.exception("Could not load the Image Trace page from %s", page_path)
+        raise HTTPException(status_code=503, detail="The Image Trace page is not available.") from exc
+    return HTMLResponse(page)
+
+
+@app.get("/api/syncnet/health")
+def syncnet_health():
+    return get_syncnet_status()
+
+
+@app.get("/api/genconvit/health")
+def genconvit_health():
+    return get_genconvit_status()
+
+
+@app.post("/api/reverse-media/fingerprint")
+async def fingerprint_reverse_media_endpoint(
+    request: Request,
+    x_evidence_sha256: str = Header(..., min_length=64, max_length=64),
+    x_file_name: str = Header(..., min_length=1, max_length=255),
+    x_media_mime_type: str = Header(..., min_length=3, max_length=100),
+    x_frame_sample_count: int = Header(4, ge=1, le=8),
+    x_include_provider_images: bool = Header(False),
+):
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", x_evidence_sha256):
+        raise HTTPException(status_code=400, detail="A valid evidence SHA-256 is required.")
+    if Path(x_file_name).name != x_file_name or "/" in x_file_name or "\\" in x_file_name:
+        raise HTTPException(status_code=400, detail="A plain evidence filename is required.")
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/octet-stream":
+        raise HTTPException(status_code=415, detail="Media must be sent as application/octet-stream.")
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > REVERSE_MEDIA_MAX_BYTES:
+                raise HTTPException(status_code=413, detail="Media exceeds the 100 MiB local fingerprinting limit.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+
+    media_bytes = bytearray()
+    digest = hashlib.sha256()
+    async for chunk in request.stream():
+        media_bytes.extend(chunk)
+        digest.update(chunk)
+        if len(media_bytes) > REVERSE_MEDIA_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Media exceeds the 100 MiB local fingerprinting limit.")
+    actual_sha256 = digest.hexdigest()
+    if not media_bytes:
+        raise HTTPException(status_code=400, detail="The selected media file is empty.")
+    if not hmac.compare_digest(actual_sha256.lower(), x_evidence_sha256.lower()):
+        raise HTTPException(status_code=422, detail="Uploaded bytes do not match the evidence SHA-256.")
+
+    try:
+        result = await run_in_threadpool(
+            fingerprint_reverse_media,
+            bytes(media_bytes),
+            x_media_mime_type,
+            x_file_name,
+            x_frame_sample_count,
+            x_include_provider_images,
+        )
+        return result
+    except ReverseMediaInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/genconvit/analyze")
+async def analyze_genconvit_video_endpoint(
+    request: Request,
+    x_evidence_sha256: str = Header(..., min_length=64, max_length=64),
+    x_file_extension: str = Header(".mp4", min_length=4, max_length=5),
+    x_analysis_mode: str = Header("rapid", min_length=4, max_length=5),
+):
+    extension = x_file_extension.lower()
+    analysis_mode = x_analysis_mode.lower()
+    if extension not in GENCONVIT_ALLOWED_VIDEO_EXTENSIONS:
+        raise HTTPException(status_code=415, detail="Choose a supported video file.")
+    if analysis_mode != "rapid":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Only the time-bounded rapid screen is available. The 15-frame ED+VAE "
+                "ensemble exceeded 50 seconds on this CPU and is not offered here."
+            ),
+        )
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", x_evidence_sha256):
+        raise HTTPException(status_code=400, detail="A valid evidence SHA-256 is required.")
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/octet-stream":
+        raise HTTPException(status_code=415, detail="The video must be sent as application/octet-stream.")
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > GENCONVIT_MAX_VIDEO_BYTES:
+                raise HTTPException(status_code=413, detail="Video exceeds the 128 MB local analysis limit.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="vexalens_genconvit_upload_") as temporary_directory:
+            video_path = Path(temporary_directory) / f"evidence{extension}"
+            digest = hashlib.sha256()
+            received_bytes = 0
+            with video_path.open("wb") as output_file:
+                async for chunk in request.stream():
+                    received_bytes += len(chunk)
+                    if received_bytes > GENCONVIT_MAX_VIDEO_BYTES:
+                        raise HTTPException(status_code=413, detail="Video exceeds the 128 MB local analysis limit.")
+                    digest.update(chunk)
+                    output_file.write(chunk)
+
+            if received_bytes == 0:
+                raise HTTPException(status_code=400, detail="The selected video file is empty.")
+            actual_sha256 = digest.hexdigest()
+            if not hmac.compare_digest(actual_sha256.lower(), x_evidence_sha256.lower()):
+                raise HTTPException(status_code=422, detail="Uploaded bytes do not match the evidence SHA-256.")
+
+            result = await run_in_threadpool(analyze_genconvit_fast_video, video_path)
+            result["source_sha256"] = actual_sha256
+            return result
+    except GenConViTNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GenConViTInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GenConViTInferenceError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/syncnet/analyze")
+async def analyze_syncnet_offset(
+    request: Request,
+    x_evidence_sha256: str = Header(..., min_length=64, max_length=64),
+    x_file_extension: str = Header(".mp4", min_length=4, max_length=5),
+):
+    extension = x_file_extension.lower()
+    if extension not in SYNCNET_ALLOWED_VIDEO_EXTENSIONS:
+        raise HTTPException(status_code=415, detail="Choose a supported video file.")
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", x_evidence_sha256):
+        raise HTTPException(status_code=400, detail="A valid evidence SHA-256 is required.")
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/octet-stream":
+        raise HTTPException(status_code=415, detail="The video must be sent as application/octet-stream.")
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > SYNCNET_MAX_VIDEO_BYTES:
+                raise HTTPException(status_code=413, detail="Video exceeds the 128 MB local analysis limit.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="vexalens_syncnet_upload_") as temporary_directory:
+            video_path = Path(temporary_directory) / f"evidence{extension}"
+            digest = hashlib.sha256()
+            received_bytes = 0
+            with video_path.open("wb") as output_file:
+                async for chunk in request.stream():
+                    received_bytes += len(chunk)
+                    if received_bytes > SYNCNET_MAX_VIDEO_BYTES:
+                        raise HTTPException(status_code=413, detail="Video exceeds the 128 MB local analysis limit.")
+                    digest.update(chunk)
+                    output_file.write(chunk)
+
+            if received_bytes == 0:
+                raise HTTPException(status_code=400, detail="The selected video file is empty.")
+            if not hmac.compare_digest(digest.hexdigest().lower(), x_evidence_sha256.lower()):
+                raise HTTPException(status_code=422, detail="Uploaded bytes do not match the evidence SHA-256.")
+
+            result = await run_in_threadpool(analyze_syncnet_video, video_path)
+            result["source_sha256"] = digest.hexdigest()
+            return result
+    except SyncNetNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except SyncNetInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SyncNetInferenceError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/cctv/analyze")
+async def analyze_cctv_video_endpoint(
+    request: Request,
+    x_evidence_sha256: str = Header(..., min_length=64, max_length=64),
+    x_file_extension: str = Header(".mp4", min_length=4, max_length=5),
+):
+    extension = x_file_extension.lower()
+    if extension not in CCTV_ALLOWED_VIDEO_EXTENSIONS:
+        raise HTTPException(status_code=415, detail="Choose a supported video file.")
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", x_evidence_sha256):
+        raise HTTPException(status_code=400, detail="A valid evidence SHA-256 is required.")
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/octet-stream":
+        raise HTTPException(status_code=415, detail="The video must be sent as application/octet-stream.")
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > CCTV_MAX_VIDEO_BYTES:
+                raise HTTPException(status_code=413, detail="Video exceeds the 128 MB local analysis limit.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+
+    with tempfile.TemporaryDirectory(prefix="vexalens_cctv_upload_") as temporary_directory:
+        video_path = Path(temporary_directory) / f"evidence{extension}"
+        original_digest = hashlib.sha256()
+        received_bytes = 0
+        with video_path.open("wb") as output_file:
+            async for chunk in request.stream():
+                received_bytes += len(chunk)
+                if received_bytes > CCTV_MAX_VIDEO_BYTES:
+                    raise HTTPException(status_code=413, detail="Video exceeds the 128 MB local analysis limit.")
+                original_digest.update(chunk)
+                output_file.write(chunk)
+
+        if received_bytes == 0:
+            raise HTTPException(status_code=400, detail="The selected video file is empty.")
+        original_sha256 = original_digest.hexdigest()
+        if not hmac.compare_digest(original_sha256.lower(), x_evidence_sha256.lower()):
+            raise HTTPException(status_code=422, detail="Uploaded bytes do not match the evidence SHA-256.")
+
+        try:
+            result = await run_in_threadpool(analyze_cctv_video, video_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        analysis_digest = hashlib.sha256()
+        with video_path.open("rb") as analyzed_file:
+            for chunk in iter(lambda: analyzed_file.read(1 << 20), b""):
+                analysis_digest.update(chunk)
+        analysis_sha256 = analysis_digest.hexdigest()
+        detector_sha256 = result.get("file", {}).get("sha256")
+        if (
+            not hmac.compare_digest(original_sha256, analysis_sha256)
+            or not isinstance(detector_sha256, str)
+            or not hmac.compare_digest(original_sha256, detector_sha256)
+        ):
+            raise HTTPException(status_code=500, detail="The analysis copy changed during processing; no result was returned.")
+
+        result["custody"] = {
+            "source_sha256": original_sha256,
+            "analysis_sha256": analysis_sha256,
+            "original_unchanged": True,
+        }
+        return result
+
+
+@app.post("/api/video-genealogy/analyze")
+async def analyze_video_genealogy_endpoint(
+    request: Request,
+    root: UploadFile = File(...),
+    candidates: list[UploadFile] = File(default=[]),
+    root_sha256: str = Form(..., min_length=64, max_length=64),
+    candidate_sha256: list[str] = Form(default=[]),
+    hash_bits: int = Form(256),
+    online_search: bool = Form(False),
+    search_query: str = Form(""),
+    custom_source_link: list[str] = Form(default=[]),
+):
+    uploads = [root, *candidates]
+    expected_hashes = [root_sha256, *candidate_sha256]
+    if not 1 <= len(uploads) <= VIDEO_GENEALOGY_MAX_MEDIA_COUNT:
+        raise HTTPException(status_code=400, detail="Choose one reference video and up to four candidates.")
+    if len(expected_hashes) != len(uploads) or any(
+        not re.fullmatch(r"[a-fA-F0-9]{64}", digest) for digest in expected_hashes
+    ):
+        raise HTTPException(status_code=400, detail="A matching SHA-256 is required for every uploaded video.")
+    if hash_bits not in VIDEO_GENEALOGY_SUPPORTED_HASH_BITS:
+        raise HTTPException(status_code=400, detail="Choose a 64, 256, or 1024-bit fingerprint.")
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > VIDEO_GENEALOGY_MAX_TOTAL_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="The combined upload exceeds the 512 MiB limit.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+
+    with tempfile.TemporaryDirectory(prefix="vexalens_video_genealogy_") as temporary_directory:
+        temporary_paths: list[Path] = []
+        labels: list[str] = []
+        received_hashes: list[str] = []
+        received_total = 0
+        for index, (upload, expected_hash) in enumerate(zip(uploads, expected_hashes)):
+            original_name = (upload.filename or "").replace("\\", "/")
+            label = original_name.rsplit("/", 1)[-1][:200] or f"Video {index + 1}"
+            extension = Path(label).suffix.lower()
+            if extension not in VIDEO_GENEALOGY_VIDEO_EXTENSIONS:
+                raise HTTPException(status_code=415, detail=f"{label} must be an AVI, M4V, MKV, MOV, MP4, or WebM video.")
+            temporary_path = Path(temporary_directory) / f"media_{index}{extension}"
+            digest = hashlib.sha256()
+            received_file_bytes = 0
+            with temporary_path.open("wb") as output_file:
+                while True:
+                    chunk = await upload.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    received_file_bytes += len(chunk)
+                    received_total += len(chunk)
+                    if received_file_bytes > VIDEO_GENEALOGY_MAX_VIDEO_BYTES:
+                        raise HTTPException(status_code=413, detail=f"{label} exceeds the 128 MiB per-video limit.")
+                    if received_total > VIDEO_GENEALOGY_MAX_TOTAL_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="The combined upload exceeds the 512 MiB limit.")
+                    digest.update(chunk)
+                    output_file.write(chunk)
+            actual_hash = digest.hexdigest()
+            if received_file_bytes == 0:
+                raise HTTPException(status_code=400, detail=f"{label} is empty.")
+            if not hmac.compare_digest(actual_hash.lower(), expected_hash.lower()):
+                raise HTTPException(status_code=422, detail=f"{label} does not match its browser-computed SHA-256.")
+            temporary_paths.append(temporary_path)
+            labels.append(label)
+            received_hashes.append(actual_hash)
+
+        try:
+            result = await run_in_threadpool(
+                analyze_video_set,
+                temporary_paths,
+                labels,
+                hash_bits,
+                online_search,
+                search_query,
+                custom_source_link,
+                False,
+            )
+        except VideoGenealogyInputError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        for index, temporary_path in enumerate(temporary_paths):
+            analysis_hash = hashlib.sha256()
+            with temporary_path.open("rb") as analyzed_file:
+                for chunk in iter(lambda: analyzed_file.read(1 << 20), b""):
+                    analysis_hash.update(chunk)
+            analysis_copy_hash = analysis_hash.hexdigest()
+            if (
+                not hmac.compare_digest(received_hashes[index], analysis_copy_hash)
+                or not hmac.compare_digest(result["files"][index]["sha256"], analysis_copy_hash)
+            ):
+                raise HTTPException(
+                    status_code=500,
+                    detail="A temporary analysis copy changed; no genealogy result was saved.",
+                )
+            result["files"][index]["custody"] = {
+                "source_sha256": received_hashes[index],
+                "analysis_copy_sha256": analysis_copy_hash,
+                "original_unchanged": True,
+            }
+
+        persist_video_genealogy_analysis(result)
+        return result
+
+
+@app.post("/api/trace")
+async def image_trace_endpoint(
+    image: UploadFile = File(...),
+    engines: str = Form(""),
+    case_id: str = Form(""),
+    social_only: bool = Form(False),
+    force_refresh: bool = Form(False),
+    deep_search: bool = Form(False),
+):
+    content_length = image.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > IMAGE_TRACE_MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Image exceeds the 15 MiB upload limit.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid image Content-Length header.") from exc
+
+    image_bytes = await image.read(IMAGE_TRACE_MAX_IMAGE_BYTES + 1)
+    if len(image_bytes) > IMAGE_TRACE_MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds the 15 MiB upload limit.")
+    selected_engines = list(dict.fromkeys(engine.strip().lower() for engine in engines.split(",") if engine.strip()))
+    if not selected_engines:
+        selected_engines = list(IMAGE_TRACE_SUPPORTED_ENGINES)
+    unsupported = [engine for engine in selected_engines if engine not in IMAGE_TRACE_SUPPORTED_ENGINES]
+    if unsupported:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported search engine(s): {', '.join(unsupported)}.",
+        )
+
+    try:
+        return await analyze_image_trace(
+            image_bytes,
+            case_id,
+            selected_engines,
+            social_only,
+            force_refresh,
+            deep_search,
+        )
+    except ImageTraceInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/trace/stream")
+async def image_trace_stream_endpoint(
+    image: UploadFile = File(...),
+    engines: str = Form(""),
+    case_id: str = Form(""),
+    social_only: bool = Form(False),
+    force_refresh: bool = Form(False),
+    deep_search: bool = Form(False),
+):
+    content_length = image.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > IMAGE_TRACE_MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Image exceeds the 15 MiB upload limit.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid image Content-Length header.") from exc
+
+    image_bytes = await image.read(IMAGE_TRACE_MAX_IMAGE_BYTES + 1)
+    if len(image_bytes) > IMAGE_TRACE_MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds the 15 MiB upload limit.")
+    selected_engines = list(dict.fromkeys(engine.strip().lower() for engine in engines.split(",") if engine.strip()))
+    if not selected_engines:
+        selected_engines = list(IMAGE_TRACE_SUPPORTED_ENGINES)
+    unsupported = [engine for engine in selected_engines if engine not in IMAGE_TRACE_SUPPORTED_ENGINES]
+    if unsupported:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported search engine(s): {', '.join(unsupported)}.",
+        )
+
+    try:
+        decode_image(image_bytes)
+        _resolve_case_id(case_id)
+    except ImageTraceInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def events():
+        try:
+            async for event in stream_image_trace(
+                image_bytes,
+                case_id,
+                selected_engines,
+                social_only,
+                force_refresh,
+                deep_search,
+            ):
+                yield f"data:{json.dumps(event, separators=(',', ':'), ensure_ascii=False)}\n\n"
+        except Exception:
+            logger.exception("Image Trace streaming request failed")
+            yield f"data:{json.dumps({'type': 'error', 'error': 'Image Trace failed while processing this request.'})}\n\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/scan")
+async def image_trace_known_links_endpoint(
+    image: UploadFile = File(...),
+    urls: str = Form(""),
+    authorization_note: str = Form(...),
+    case_id: str = Form(""),
+):
+    content_length = image.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > IMAGE_TRACE_MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Image exceeds the 15 MiB upload limit.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid image Content-Length header.") from exc
+
+    image_bytes = await image.read(IMAGE_TRACE_MAX_IMAGE_BYTES + 1)
+    if len(image_bytes) > IMAGE_TRACE_MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds the 15 MiB upload limit.")
+    submitted_urls = [line.strip() for line in urls.splitlines() if line.strip()]
+    if not submitted_urls or len(submitted_urls) > IMAGE_TRACE_MAX_KNOWN_LINKS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Provide between 1 and {IMAGE_TRACE_MAX_KNOWN_LINKS} public URLs, one per line.",
+        )
+    if not authorization_note.strip() or len(authorization_note) > 500:
+        raise HTTPException(status_code=400, detail="Provide an authorization note of 1 to 500 characters.")
+    normalized_urls: list[str] = []
+    seen_urls: set[str] = set()
+    for submitted_url in submitted_urls:
+        normalized_url = normalize_result_url(submitted_url)
+        if not normalized_url or _is_search_engine_results_page(normalized_url):
+            raise HTTPException(status_code=400, detail="Each URL must be a public HTTP(S) post or profile page.")
+        if normalized_url not in seen_urls:
+            normalized_urls.append(normalized_url)
+            seen_urls.add(normalized_url)
+    if len(normalized_urls) > IMAGE_TRACE_MAX_KNOWN_LINKS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Provide no more than {IMAGE_TRACE_MAX_KNOWN_LINKS} unique public URLs.",
+        )
+
+    try:
+        for normalized_url in normalized_urls:
+            await asyncio.wait_for(asyncio.to_thread(_resolve_public_url, normalized_url), timeout=10)
+        return await scan_known_links(image_bytes, normalized_urls, authorization_note, case_id)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=400, detail="A supplied URL did not resolve within 10 seconds.") from exc
+    except (OSError, UnsafeImageUrlError) as exc:
+        raise HTTPException(status_code=400, detail="A supplied URL did not resolve to a public address.") from exc
+    except ImageTraceInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/cases")
+def image_trace_cases(limit: int = Query(50, ge=1, le=200)):
+    return {"cases": list_search_records(limit)}
+
+
+@app.get("/api/cases/{record_id}/report", response_class=HTMLResponse)
+def image_trace_case_report(record_id: int):
+    record = get_search_record(record_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Image Trace case record not found.")
+    return HTMLResponse(render_case_report(record))
+
+
+@app.get("/api/cases/{record_id}")
+def image_trace_case(record_id: int):
+    record = get_search_record(record_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Image Trace case record not found.")
+    return record
+
+
+@app.get("/api/verify-log")
+def image_trace_verify_log():
+    return verify_search_log()
+
 
 class ELARequest(BaseModel):
     image_base64: str = Field(..., description="Base64 encoded image string or data URL")
@@ -40,6 +658,7 @@ def ela_health():
     return {
         "status": "operational",
         "service": "VexaLens ELA Forensic Engine",
+        "features": ["reverse_media_fingerprint", "video_genealogy", "image_trace"],
         "engine": "Pillow / NumPy",
         "supported_formats": ["JPEG", "PNG", "WEBP", "TIFF", "BMP"]
     }

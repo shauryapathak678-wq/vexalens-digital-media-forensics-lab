@@ -30,16 +30,19 @@ import {
   analyzeWithPuterAI,
   connectPuterAccount,
   formatPuterError,
+  formatPuterMicrocents,
   getDefaultPuterModel,
   getPuterMonthlyUsage,
   isPuterAvailable,
   isPuterSignedIn,
   listPuterModels,
   loadOriginalImageFile,
+  requestPuterAccountSwitch,
   type PuterModelOption,
   type PuterVisualAssessment,
   type PuterVisualAssessmentResult,
   type PuterMonthlyUsage,
+  type PuterTokenProgress,
 } from '@/lib/forensics/puterAiDetector';
 import { savePuterImageDetectionResult } from '@/lib/forensics/puterDetectionStore';
 import {
@@ -121,6 +124,9 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
   const [puterUsage, setPuterUsage] = useState<PuterMonthlyUsage | null>(null);
   const [puterUsageLoading, setPuterUsageLoading] = useState(false);
   const [puterUsageError, setPuterUsageError] = useState<string | null>(null);
+  const [puterUsageRefreshKey, setPuterUsageRefreshKey] = useState(0);
+  const [puterAccountMessage, setPuterAccountMessage] = useState<string | null>(null);
+  const [puterTokenProgress, setPuterTokenProgress] = useState<PuterTokenProgress | null>(null);
   const [puterSaveMessage, setPuterSaveMessage] = useState<string | null>(null);
   const [contrastiveDeepfakeLoading, setContrastiveDeepfakeLoading] = useState(false);
   const [contrastiveDeepfakeError, setContrastiveDeepfakeError] = useState<string | null>(null);
@@ -207,6 +213,7 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
     setPuterError(null);
     setPuterResult(null);
     setPuterSaveMessage(null);
+    setPuterTokenProgress(null);
     setContrastiveDeepfakeLoading(false);
     setContrastiveDeepfakeError(null);
     setContrastiveDeepfakeResult(null);
@@ -234,7 +241,7 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
         if (active) setPuterUsageLoading(false);
       });
     return () => { active = false; };
-  }, [puterAvailable, puterSignedIn]);
+  }, [puterAvailable, puterSignedIn, puterUsageRefreshKey]);
 
   useEffect(() => {
     if (selectedItem?.mediaType === 'video') {
@@ -309,6 +316,7 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
     setPuterError(null);
     setPuterResult(null);
     setPuterSaveMessage(null);
+    setPuterTokenProgress({ estimatedOutputTokens: 0, isExact: false });
     try {
       const sourceUrl = target.previewUrl || '';
       if (
@@ -326,6 +334,11 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
         selectedPuterModel,
         target.sha256Hash,
         timeoutController.signal,
+        (progress) => {
+          if (requestId === puterRequestId.current && activeItem?.id === target.id) {
+            setPuterTokenProgress(progress);
+          }
+        },
       );
       if (requestId !== puterRequestId.current || activeItem?.id !== target.id) return;
 
@@ -404,6 +417,29 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
       const signedIn = isPuterSignedIn();
       setPuterSignedIn(signedIn);
       if (!signedIn) throw new Error('Puter sign-in did not complete. Please try again.');
+    } catch (error) {
+      setPuterError(formatPuterError(error));
+    } finally {
+      setPuterConnectLoading(false);
+    }
+  };
+
+  const handleSwitchPuterAccount = async () => {
+    setPuterConnectLoading(true);
+    setPuterError(null);
+    setPuterAccountMessage(null);
+    setPuterResult(null);
+    setPuterConsent(false);
+    setPuterSaveMessage(null);
+    setPuterTokenProgress(null);
+    try {
+      await requestPuterAccountSwitch();
+      const signedIn = isPuterSignedIn();
+      setPuterSignedIn(signedIn);
+      if (!signedIn) throw new Error('Puter sign-in did not complete. Please try again.');
+      setPuterModelsRefreshKey((key) => key + 1);
+      setPuterUsageRefreshKey((key) => key + 1);
+      setPuterAccountMessage('Puter sign-in completed. Confirm the account in the sign-in window.');
     } catch (error) {
       setPuterError(formatPuterError(error));
     } finally {
@@ -800,14 +836,30 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
                   AI-powered analysis to examine whether this image may be AI-generated or captured using a camera.
                 </p>
               </div>
-              <span className={`rounded-full border px-3 py-1 text-[11px] font-semibold ${
-                puterSignedIn
-                  ? 'border-emerald-800 bg-emerald-950/50 text-emerald-200'
-                  : 'border-amber-800 bg-amber-950/40 text-amber-200'
-              }`}>
-                Puter {puterSignedIn ? 'Connected' : 'Not connected'}
-              </span>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <span className={`rounded-full border px-3 py-1 text-[11px] font-semibold ${
+                  puterSignedIn
+                    ? 'border-emerald-800 bg-emerald-950/50 text-emerald-200'
+                    : 'border-amber-800 bg-amber-950/40 text-amber-200'
+                }`}>
+                  Puter {puterSignedIn ? 'Connected' : 'Not connected'}
+                </span>
+                {puterSignedIn && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSwitchPuterAccount()}
+                    disabled={!puterAvailable || puterConnectLoading || puterLoading}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-[11px] font-medium text-slate-300 transition-colors hover:bg-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${puterConnectLoading ? 'animate-spin' : ''}`} />
+                    {puterConnectLoading ? 'Opening sign-in…' : 'Switch Puter account'}
+                  </button>
+                )}
+              </div>
             </div>
+            {puterAccountMessage && (
+              <p role="status" className="text-[11px] text-slate-400">{puterAccountMessage}</p>
+            )}
 
             <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
               <div className="overflow-hidden rounded-lg border border-slate-800 bg-slate-900">
@@ -1032,7 +1084,7 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
                     <dd className="text-slate-200">
                       {puterResult.usage.costMicrocents === undefined
                         ? 'Not provided by Puter'
-                        : `$${(puterResult.usage.costMicrocents / 100_000_000).toFixed(8)} USD`}
+                        : formatPuterMicrocents(puterResult.usage.costMicrocents)}
                     </dd>
                   </div>
                 </dl>
@@ -1086,6 +1138,15 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
             {puterUsageError && (
               <p role="status" className="text-xs text-amber-300">{puterUsageError}</p>
             )}
+            {(puterLoading || puterTokenProgress) && (
+              <p role="status" className="rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs text-cyan-200">
+                {puterTokenProgress?.isExact
+                  ? `Puter-reported tokens: input ${puterTokenProgress.inputTokens ?? 'not provided'} · output ${puterTokenProgress.outputTokens ?? 'not provided'}.`
+                  : puterLoading
+                    ? `Live output-token estimate: ${puterTokenProgress?.estimatedOutputTokens ?? 0} (approximate; based on streamed text).`
+                    : `Output-token estimate: ${puterTokenProgress?.estimatedOutputTokens ?? 0}. Puter did not provide exact token totals.`}
+              </p>
+            )}
             {puterUsage && (
               <div className="space-y-3">
                 <div className="grid grid-cols-2 gap-2">
@@ -1094,7 +1155,7 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
                     <strong className="mt-1 block text-sm text-cyan-200">
                       {puterUsage.remainingMicrocents === undefined
                         ? 'Not available'
-                        : `$${(puterUsage.remainingMicrocents / 100_000_000).toFixed(4)}`}
+                        : formatPuterMicrocents(puterUsage.remainingMicrocents)}
                     </strong>
                   </div>
                   <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
@@ -1102,15 +1163,15 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
                     <strong className="mt-1 block text-sm text-slate-200">
                       {puterUsage.allowanceMicrocents === undefined
                         ? 'Not available'
-                        : `$${(puterUsage.allowanceMicrocents / 100_000_000).toFixed(4)}`}
+                        : formatPuterMicrocents(puterUsage.allowanceMicrocents)}
                     </strong>
                   </div>
                 </div>
                 <div className="space-y-1 text-[11px] text-slate-400">
                   <p>Resources used: {puterUsage.usedMicrocents === undefined
                     ? 'Not available'
-                    : `$${(puterUsage.usedMicrocents / 100_000_000).toFixed(4)}`}</p>
-                  <p>Usage: {puterUsage.usedMicrocents === undefined || !puterUsage.allowanceMicrocents
+                    : formatPuterMicrocents(puterUsage.usedMicrocents)}</p>
+                  <p>Allowance used: {puterUsage.usedMicrocents === undefined || !puterUsage.allowanceMicrocents
                     ? 'Not available'
                     : `${((puterUsage.usedMicrocents / puterUsage.allowanceMicrocents) * 100).toFixed(1)}%`}</p>
                   <p>AI request count: {puterUsage.aiRequestCount ?? 'Not provided'}</p>
@@ -1131,7 +1192,7 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
                             {usage.count ?? '—'} requests
                             {usage.costMicrocents === undefined
                               ? ''
-                              : ` · $${(usage.costMicrocents / 100_000_000).toFixed(6)}`}
+                              : ` · ${formatPuterMicrocents(usage.costMicrocents)}`}
                           </span>
                         </li>
                       ))}
@@ -1139,7 +1200,7 @@ export const AIOriginAssessmentView: React.FC<AIOriginAssessmentViewProps> = ({
                   </details>
                 )}
                 <p className="text-[10px] text-slate-500">
-                  Per-API usage may take about one minute to update. This balance is separate from the cost of the last request.
+                  Per-API usage may take about one minute to update. Allowance used is the portion already consumed, not the remaining percentage. Amounts show up to eight decimals. Puter controls account funding and model access; VexaLens cannot add funds.
                 </p>
               </div>
             )}

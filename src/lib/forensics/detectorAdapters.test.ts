@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
+  ELAResidualAdapter,
   SpectralPRNUAdapter,
   FaceBoundarySeamAdapter,
   C2PAProvenanceAdapter,
@@ -7,6 +8,12 @@ import {
   getDefaultDetectorAdapters,
 } from './detectorAdapters';
 import { NormalizedDetectorOutput } from '@/types/forensics';
+import * as elaModule from './ela';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 describe('Multi-Model Detector Adapter Architecture (Module 4)', () => {
   it('instantiates all default registered forensic adapters with valid metadata', () => {
@@ -35,6 +42,73 @@ describe('Multi-Model Detector Adapter Architecture (Module 4)', () => {
     expect(result.status).toBe('failed');
     expect(result.verdict).toBe('unavailable');
     expect(result.errorMessage).toContain('Missing dataUrl');
+  });
+
+  it('exposes reliability-gated ELA hotspot coordinates for the localization overlay', async () => {
+    class TestImage {
+      onload: ((event: Event) => void) | null = null;
+
+      set src(_value: string) {
+        this.onload?.(new Event('load'));
+      }
+    }
+
+    vi.stubGlobal('Image', TestImage);
+    vi.spyOn(elaModule, 'performELA').mockResolvedValue({
+      reliability: 'high',
+      reliability_reasons: [],
+      ela_verdict: 'possible_local_edit',
+      hotspots: [{
+        id: 'ela_hotspot_1',
+        x: 20,
+        y: 30,
+        w: 40,
+        h: 50,
+        xPct: 20,
+        yPct: 30,
+        widthPct: 40,
+        heightPct: 50,
+        area_pct: 20,
+        mean_z: 7.2,
+        peak_z: 9.1,
+        locationName: 'Central Region',
+        description: 'Localized recompression residual.',
+      }],
+      exif_summary: { hasExif: false, isMessagingAppSuspect: false, format: 'JPEG' },
+      ai_origin: { status: 'not_assessed', signals: [], details: 'Not assessed.' },
+      dataUrl: 'data:image/png;base64,',
+      width: 100,
+      height: 100,
+      plainEnglishExplanation: '',
+      hindiExplanation: '',
+      disclaimer: '',
+    });
+
+    const result = await new ELAResidualAdapter().analyze({
+      mediaId: 'image-1',
+      fileName: 'evidence.jpg',
+      mediaType: 'image',
+      dataUrl: 'data:image/jpeg;base64,',
+    });
+
+    expect(result.spatialAnalysis).toEqual({
+      method: 'ela',
+      reliability: 'high',
+      verdict: 'possible_local_edit',
+      reliabilityReasons: [],
+      regions: [{
+        id: 'ela_hotspot_1',
+        xPct: 20,
+        yPct: 30,
+        widthPct: 40,
+        heightPct: 50,
+        label: 'Central Region',
+        areaPct: 20,
+        meanZ: 7.2,
+        peakZ: 9.1,
+        description: 'Localized recompression residual.',
+      }],
+    });
   });
 
   it('evaluates consensus without blindly averaging incompatible scores', () => {

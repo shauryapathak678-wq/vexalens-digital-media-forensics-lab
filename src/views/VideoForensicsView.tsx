@@ -2,6 +2,8 @@ import React, { useState, useRef, useEffect } from 'react';
 import { EvidenceItem, AnalysisFinding } from '@/types/forensics';
 import { extractVideoKeyframes, ExtractedFrame, VideoForensicAnalysis } from '@/lib/forensics/video';
 import { formatShortHash } from '@/lib/forensics/crypto';
+import { CctvTamperPanel } from '@/components/forensics/CctvTamperPanel';
+import { VideoMutationTreePanel } from '@/components/forensics/VideoMutationTreePanel';
 import {
   AlertCircle,
   Video,
@@ -174,14 +176,18 @@ export const VideoForensicsView: React.FC<VideoForensicsViewProps> = ({
 
   if (!activeItem) {
     return (
-      <div className="p-8 max-w-4xl mx-auto my-12 text-center space-y-4 vl-surface p-12">
-        <div className="w-16 h-16 rounded-2xl bg-cyan-950/40 border border-cyan-800/40 flex items-center justify-center mx-auto text-cyan-400">
-          <Film className="w-8 h-8" />
+      <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6">
+        <div className="p-8 text-center space-y-4 vl-surface">
+          <div className="w-16 h-16 rounded-2xl bg-cyan-950/40 border border-cyan-800/40 flex items-center justify-center mx-auto text-cyan-400">
+            <Film className="w-8 h-8" />
+          </div>
+          <h2 className="text-xl font-bold text-slate-100">No Video Evidence Ingested</h2>
+          <p className="text-sm text-slate-400 max-w-md mx-auto">
+            Ingest MP4, WebM, or MOV streams to activate keyframe auditing, or use the local CCTV analysis section below.
+          </p>
         </div>
-        <h2 className="text-xl font-bold text-slate-100">No Video Evidence Ingested</h2>
-        <p className="text-sm text-slate-400 max-w-md mx-auto">
-          No video evidence is currently attached to this case dossier. Ingest MP4, WebM, or MOV streams in the Evidence Intake view to activate keyframe auditing.
-        </p>
+        <CctvTamperPanel />
+        <VideoMutationTreePanel />
       </div>
     );
   }
@@ -539,6 +545,9 @@ export const VideoForensicsView: React.FC<VideoForensicsViewProps> = ({
           </div>
         </div>
       </div>
+
+      <CctvTamperPanel />
+      <VideoMutationTreePanel />
     </div>
   );
 };

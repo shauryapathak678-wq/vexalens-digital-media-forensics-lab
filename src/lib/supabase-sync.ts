@@ -9,10 +9,12 @@
  *   analysis_findings: investigation_id → investigationId, observed_evidence → observedEvidence, etc.
  *   reports: report_number → reportNumber, report_snapshot → reportSnapshot, etc.
  */
-import { getSupabaseClient, getAuthUser } from './supabase';
+import * as tus from 'tus-js-client';
+import { getSupabaseClient, getAuthUser, getSupabaseConfig } from './supabase';
 import type {
   Investigation,
   EvidenceItem,
+  EvidenceMetadata,
   AnalysisFinding,
   ActivityLog,
   PermanentReportRecord,
@@ -25,8 +27,18 @@ import type { PuterVisualAssessmentResult } from '@/lib/forensics/puterAiDetecto
 import type { DeepSafeImageAnalysis } from '@/lib/forensics/deepsafeImageDetector';
 
 const pendingInvestigationCreates = new Map<string, Promise<Investigation>>();
+const RESUMABLE_VIDEO_UPLOAD_THRESHOLD_BYTES = 6 * 1024 * 1024;
+const RESUMABLE_VIDEO_UPLOAD_CHUNK_BYTES = 6 * 1024 * 1024;
 
 const LOCAL_EMAIL_VERIFICATIONS_KEY = 'vexalens_local_email_verifications';
+
+function getEvidenceUploadErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error || '');
+  if (/\b413\b|maximum size exceeded|payload too large/i.test(message)) {
+    return 'Supabase rejected this file because it exceeds the project or bucket upload-size limit. Resumable uploads cannot bypass that limit. Check Storage Settings and the evidence bucket limits.';
+  }
+  return message || 'Storage request failed.';
+}
 
 export function getLocalEmailVerifications(): EmailVerificationRecord[] {
   try {
@@ -562,10 +574,68 @@ export async function syncFetchEvidenceItems(investigationId?: string): Promise<
   }
 }
 
+async function uploadEvidenceFile(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  storagePath: string,
+  file: File | Blob,
+  contentType: string,
+  onProgress?: (uploadedBytes: number, totalBytes: number) => void,
+): Promise<string> {
+  if (contentType.startsWith('video/') && file.size > RESUMABLE_VIDEO_UPLOAD_THRESHOLD_BYTES) {
+    const config = getSupabaseConfig();
+    if (!config.url || !config.anonKey) {
+      throw new Error('Supabase upload configuration is unavailable.');
+    }
+    const { data: sessionData, error: sessionError } = await client.auth.getSession();
+    if (sessionError || !sessionData.session?.access_token) {
+      throw new Error('Sign in to Supabase before uploading video evidence.');
+    }
+
+    return new Promise((resolve, reject) => {
+      const upload = new tus.Upload(file, {
+        endpoint: `${config.url.replace(/\/+$/, '')}/storage/v1/upload/resumable`,
+        headers: {
+          Authorization: `Bearer ${sessionData.session.access_token}`,
+          apikey: config.anonKey,
+          'x-upsert': 'false',
+        },
+        metadata: {
+          bucketName: 'evidence',
+          objectName: storagePath,
+          contentType,
+          cacheControl: '3600',
+        },
+        chunkSize: RESUMABLE_VIDEO_UPLOAD_CHUNK_BYTES,
+        retryDelays: [0, 1000, 3000, 5000],
+        storeFingerprintForResuming: false,
+        removeFingerprintOnSuccess: true,
+        onProgress: (uploadedBytes, totalBytes) => onProgress?.(uploadedBytes, totalBytes),
+        onError: reject,
+        onSuccess: () => {
+          onProgress?.(file.size, file.size);
+          resolve(storagePath);
+        },
+      });
+      upload.start();
+    });
+  }
+
+  onProgress?.(0, file.size);
+  const { data, error } = await client.storage
+    .from('evidence')
+    .upload(storagePath, file, { upsert: false, contentType });
+  if (error || !data) {
+    throw new Error(error?.message || 'No storage path returned.');
+  }
+  onProgress?.(file.size, file.size);
+  return data.path || storagePath;
+}
+
 export async function syncAddEvidenceItem(
   item: Omit<EvidenceItem, 'id' | 'createdAt'>,
   file: File | Blob,
-  hashesPromise: Promise<{ sha256: string; md5: string }>
+  hashesPromise: Promise<{ sha256: string; md5: string }>,
+  onUploadProgress?: (uploadedBytes: number, totalBytes: number) => void,
 ): Promise<EvidenceItem> {
   const client = getSupabaseClient();
   const user = await getAuthUser();
@@ -588,20 +658,18 @@ export async function syncAddEvidenceItem(
 
   const safeName = item.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
   const storagePath = `${user.id}/${investigationId}/${crypto.randomUUID()}_${safeName}`;
-  const uploadPromise = client.storage
-    .from('evidence')
-    .upload(storagePath, file, { upsert: false, contentType: file.type || item.mimeType });
+  const uploadPromise = uploadEvidenceFile(
+    client,
+    storagePath,
+    file,
+    file.type || item.mimeType,
+    onUploadProgress,
+  );
   const [uploadResult, hashesResult] = await Promise.allSettled([uploadPromise, hashesPromise]);
   if (uploadResult.status === 'rejected') {
-    throw new Error(`Evidence file upload failed: ${uploadResult.reason instanceof Error ? uploadResult.reason.message : 'Storage request failed'}`);
+    throw new Error(`Evidence file upload failed: ${getEvidenceUploadErrorMessage(uploadResult.reason)}`);
   }
-  const { data: uploadData, error: uploadError } = uploadResult.value;
-
-  if (uploadError || !uploadData) {
-    throw new Error(`Evidence file upload failed: ${uploadError?.message || 'No storage path returned'}`);
-  }
-
-  const uploadedPath = uploadData.path || storagePath;
+  const uploadedPath = uploadResult.value;
   if (hashesResult.status === 'rejected') {
     const { error: cleanupError } = await client.storage.from('evidence').remove([uploadedPath]);
     if (cleanupError) console.error('[Sync] remove evidence upload after hash failure:', cleanupError.message);
@@ -685,6 +753,24 @@ export async function syncUpdateEvidenceThumbnail(id: string, thumbnailUrl: stri
 
   if (error) {
     throw new Error(`Video preview frame could not be saved in Supabase: ${error.message}`);
+  }
+}
+
+export async function syncUpdateEvidenceMetadata(id: string, metadata: EvidenceMetadata): Promise<void> {
+  const client = getSupabaseClient();
+  const user = await getAuthUser();
+  if (!client || !user) throw new Error('Sign in to Supabase before saving evidence metadata.');
+
+  const { error } = await client
+    .from('evidence_items')
+    .update({ metadata })
+    .eq('id', id)
+    .eq('user_id', user.id)
+    .select('id')
+    .single();
+
+  if (error) {
+    throw new Error(`Evidence metadata could not be saved in Supabase: ${error.message}`);
   }
 }
 
@@ -840,8 +926,8 @@ export async function syncSaveDeepSafeImageDetection(
     processing_status: result.processing_status,
     limitations: [
       'Model sigmoid scores are not calibrated probabilities of image origin.',
-      'Hard voting is used; raw model scores are not averaged.',
-      'A non-flagged result does not prove that the image is genuine or unmanipulated.',
+      'No decision threshold or combined model verdict is validated for this use.',
+      'The serving SDK may return a default-threshold class field; VexaLens does not use it as an assessment.',
       'This research-grade screening result requires independent forensic corroboration.',
     ],
     analyzed_at: result.analyzed_at,
@@ -879,36 +965,47 @@ export async function syncFetchDeepSafeImageDetectionHistory(
     throw new Error(`DeepSafe analysis history could not be loaded: ${error.message}`);
   }
 
-  return (data || []).map((row) => ({
-    provider: 'DeepSafe',
-    provider_revision: row.model_version,
-    analysis_version: '1.0.0',
-    investigation_id: row.investigation_id,
-    evidence_id: row.evidence_id,
-    file_name: row.file_name,
-    mime_type: row.mime_type,
-    file_size: Number(row.file_size || 0),
-    image: {
+  return (data || []).map((row) => {
+    const models = row.model_outputs as DeepSafeImageAnalysis['models'];
+    const analysisVersion = Object.values(models || {}).some((model) => model?.model_version?.startsWith('1.1.'))
+      ? '1.1.0'
+      : '1.0.0';
+    const nullableCount = (value: unknown): number | null => {
+      if (value === null || value === undefined) return null;
+      const count = typeof value === 'number' ? value : Number(value);
+      return Number.isFinite(count) ? count : null;
+    };
+    return {
+      provider: 'DeepSafe',
+      provider_revision: row.model_version,
+      analysis_version: analysisVersion,
+      investigation_id: row.investigation_id,
+      evidence_id: row.evidence_id,
+      file_name: row.file_name,
       mime_type: row.mime_type,
-      format: row.mime_type === 'image/png' ? 'PNG' : 'JPEG',
-      width: row.image_width,
-      height: row.image_height,
-      sha256: row.image_sha256,
-    },
-    models: row.model_outputs as DeepSafeImageAnalysis['models'],
-    ensemble: {
-      method: row.ensemble_method || 'DeepSafe hard voting',
-      assessment: row.assessment as DeepSafeImageAnalysis['ensemble']['assessment'],
-      fake_votes: Number(row.fake_votes || 0),
-      total_votes: Number(row.total_votes || 0),
-      score: null,
-      observations: Array.isArray(row.observations) ? row.observations : [],
-    },
-    processing_status: row.processing_status as DeepSafeImageAnalysis['processing_status'],
-    duration_ms: Number(row.duration_ms || 0),
-    analyzed_at: row.analyzed_at,
-    error_detail: row.error_detail,
-  }));
+      file_size: Number(row.file_size || 0),
+      image: {
+        mime_type: row.mime_type,
+        format: row.mime_type === 'image/png' ? 'PNG' : 'JPEG',
+        width: row.image_width,
+        height: row.image_height,
+        sha256: row.image_sha256,
+      },
+      models,
+      ensemble: {
+        method: row.ensemble_method || 'Legacy DeepSafe hard voting',
+        assessment: row.assessment as DeepSafeImageAnalysis['ensemble']['assessment'],
+        fake_votes: nullableCount(row.fake_votes),
+        total_votes: nullableCount(row.total_votes),
+        score: null,
+        observations: Array.isArray(row.observations) ? row.observations : [],
+      },
+      processing_status: row.processing_status as DeepSafeImageAnalysis['processing_status'],
+      duration_ms: Number(row.duration_ms || 0),
+      analyzed_at: row.analyzed_at,
+      error_detail: row.error_detail,
+    };
+  });
 }
 
 export async function syncDeleteFinding(id: string): Promise<boolean> {

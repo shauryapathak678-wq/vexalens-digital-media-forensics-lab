@@ -23,32 +23,30 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 MAX_IMAGE_BYTES = int(os.getenv("DEEPSAFE_MAX_IMAGE_BYTES", str(25 * 1024 * 1024)))
 MAX_IMAGE_PIXELS = int(os.getenv("DEEPSAFE_MAX_IMAGE_PIXELS", "30000000"))
 MODEL_TIMEOUT_SECONDS = min(
-    25.0,
-    max(1.0, float(os.getenv("DEEPSAFE_MODEL_TIMEOUT_SECONDS", "25"))),
+    90.0,
+    max(1.0, float(os.getenv("DEEPSAFE_MODEL_TIMEOUT_SECONDS", "90"))),
 )
-MODEL_THRESHOLD = 0.5
-
 MODEL_CONFIG: dict[str, dict[str, str]] = {
     "npr_deepfakedetection": {
         "name": "NPR Deepfake Detection",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "url": os.getenv("DEEPSAFE_NPR_PREDICT_URL", "").strip(),
     },
     "universalfakedetect": {
         "name": "UniversalFakeDetect",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "url": os.getenv("DEEPSAFE_UFD_PREDICT_URL", "").strip(),
     },
 }
 
 SCORE_MEANING = (
-    "Uncalibrated sigmoid fake-class score from the model; higher values indicate "
-    "a stronger fake-class output at the configured 0.5 threshold. It is not a "
-    "calibrated probability of image origin."
+    "Sigmoid-transformed fake-class logit; higher values indicate a stronger "
+    "fake-class output. It is uncalibrated and is not a probability of image origin."
 )
+SCORE_TYPE = "uncalibrated_sigmoid_fake_class_logit"
 FUSION_METHOD = (
-    "DeepSafe hard voting on each model's thresholded classification at 0.5. "
-    "Raw scores are not averaged. A two-model tie or incomplete model set is inconclusive."
+    "No aggregate verdict is computed. NPR and UniversalFakeDetect scores remain "
+    "independent; no decision threshold has been validated for this use."
 )
 bearer_scheme = HTTPBearer(auto_error=False)
 active_hashes: set[str] = set()
@@ -57,7 +55,7 @@ analysis_semaphore = asyncio.Semaphore(1)
 
 app = FastAPI(
     title="VexaLens DeepSafe Image Inference",
-    version="1.0.0",
+    version="1.1.0",
     docs_url=None,
     redoc_url=None,
 )
@@ -133,8 +131,10 @@ def normalize_model_result(
         "model_version": config["version"],
         "status": "failed",
         "score": None,
+        "raw_logit": None,
+        "score_type": SCORE_TYPE,
         "score_meaning": SCORE_MEANING,
-        "threshold": MODEL_THRESHOLD,
+        "threshold": None,
         "classification": None,
         "inference_time_seconds": None,
         "raw_output": raw_output,
@@ -149,35 +149,42 @@ def normalize_model_result(
         return normalized
 
     score = raw_output.get("probability")
-    prediction = raw_output.get("prediction")
-    class_name = raw_output.get("class", raw_output.get("class_name"))
+    raw_logit = raw_output.get("raw_logit")
     inference_time = raw_output.get("inference_time")
     if (
         isinstance(score, bool)
         or not isinstance(score, (float, int))
         or not math.isfinite(float(score))
         or not 0.0 <= float(score) <= 1.0
-        or not isinstance(prediction, int)
-        or prediction not in (0, 1)
-        or isinstance(prediction, bool)
-        or class_name not in {"fake", "real"}
+        or (
+            raw_logit is not None
+            and (
+                isinstance(raw_logit, bool)
+                or not isinstance(raw_logit, (float, int))
+                or not math.isfinite(float(raw_logit))
+            )
+        )
     ):
-        normalized["error"] = "The model returned an invalid score or classification."
+        normalized["error"] = "The model returned an invalid fake-class score or logit."
         return normalized
 
-    classification = "fake" if prediction == 1 else "real"
-    if (
-        (float(score) >= MODEL_THRESHOLD) != (prediction == 1)
-        or class_name != classification
-    ):
-        normalized["error"] = "The model score and classification were inconsistent."
-        return normalized
+    score_value = float(score)
+    logit_value = float(raw_logit) if raw_logit is not None else None
+    if logit_value is not None:
+        sigmoid_score = (
+            1.0 / (1.0 + math.exp(-logit_value))
+            if logit_value >= 0
+            else math.exp(logit_value) / (1.0 + math.exp(logit_value))
+        )
+        if not math.isclose(score_value, sigmoid_score, rel_tol=1e-5, abs_tol=1e-6):
+            normalized["error"] = "The model score did not match its reported logit."
+            return normalized
 
     normalized.update(
         {
             "status": "completed",
-            "score": float(score),
-            "classification": classification,
+            "score": score_value,
+            "raw_logit": logit_value,
             "inference_time_seconds": (
                 float(inference_time)
                 if isinstance(inference_time, (float, int))
@@ -209,43 +216,29 @@ def build_ensemble(model_results: dict[str, dict[str, Any]]) -> dict[str, Any]:
         for result in model_results.values()
         if result["status"] == "completed"
     ]
-    fake_votes = sum(result["classification"] == "fake" for result in completed)
-    total_votes = len(completed)
 
-    if total_votes == 0:
+    if not completed:
         assessment = "analysis_failed"
         observations = [
             "Neither DeepSafe detector returned a usable result; image analysis failed."
         ]
-    elif total_votes < len(MODEL_CONFIG):
+    elif len(completed) < len(MODEL_CONFIG):
         assessment = "inconclusive"
         observations = [
-            "Only one of the two configured detectors completed; the overall assessment is inconclusive."
-        ]
-    elif fake_votes == total_votes:
-        assessment = "possible_ai_generated"
-        observations = [
-            "Both detectors identified patterns associated with AI-generated or manipulated imagery. "
-            "This is a model prediction, not a verified forensic fact."
-        ]
-    elif fake_votes == 0:
-        assessment = "non_flagged_consistent"
-        observations = [
-            "Neither detector crossed its configured fake-class threshold. This does not prove that "
-            "the image is genuine or unmanipulated."
+            "At least one detector was unavailable; the available per-model score is not an overall assessment."
         ]
     else:
         assessment = "inconclusive"
         observations = [
-            "The available detectors produced different classifications; additional forensic "
-            "examination is needed."
+            "Both per-model scores are available, but no validated decision threshold or combined "
+            "assessment is provided for this use."
         ]
 
     return {
         "method": FUSION_METHOD,
         "assessment": assessment,
-        "fake_votes": fake_votes,
-        "total_votes": total_votes,
+        "fake_votes": None,
+        "total_votes": None,
         "score": None,
         "observations": observations,
     }
@@ -268,7 +261,7 @@ async def query_model(
     try:
         response = await client.post(
             endpoint,
-            json={"image_data": encoded_image, "threshold": MODEL_THRESHOLD},
+            json={"image_data": encoded_image},
         )
         response.raise_for_status()
         raw_output: Any = response.json()
@@ -404,6 +397,9 @@ async def analyze_image(file: UploadFile = File(...)) -> dict[str, Any]:
             )
             model_results = dict(zip(model_ids, model_outputs))
         ensemble = build_ensemble(model_results)
+        completed_model_count = sum(
+            result["status"] == "completed" for result in model_results.values()
+        )
         errors = [
             f'{result["model_name"]}: {result["error"]}'
             for result in model_results.values()
@@ -412,15 +408,15 @@ async def analyze_image(file: UploadFile = File(...)) -> dict[str, Any]:
         return {
             "provider": "DeepSafe",
             "provider_revision": "2285e8aaa30b2df0508d570172643d1cae40703f",
-            "analysis_version": "1.0.0",
+            "analysis_version": "1.1.0",
             "image": image_info,
             "models": model_results,
             "ensemble": ensemble,
             "processing_status": (
                 "failed"
-                if ensemble["assessment"] == "analysis_failed"
+                if completed_model_count == 0
                 else "partial"
-                if ensemble["total_votes"] < len(MODEL_CONFIG)
+                if completed_model_count < len(MODEL_CONFIG)
                 else "completed"
             ),
             "duration_ms": round((time.monotonic() - inference_started) * 1000),

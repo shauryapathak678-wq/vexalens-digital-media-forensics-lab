@@ -2,15 +2,41 @@
  * Cryptographic SHA-256 Forensics Utilities
  * Complies with NIST FIPS 180-4 standard
  */
+import { sha256 } from '@noble/hashes/sha2';
 import SparkMD5 from 'spark-md5';
 
-export async function calculateEvidenceHashes(data: Blob): Promise<{ sha256: string; md5: string }> {
-  const buffer = await data.arrayBuffer();
-  const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
+const HASH_CHUNK_BYTES = 4 * 1024 * 1024;
+
+export interface EvidenceHashProgress {
+  processedBytes: number;
+  totalBytes: number;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function calculateEvidenceHashes(
+  data: Blob,
+  onProgress?: (progress: EvidenceHashProgress) => void,
+): Promise<{ sha256: string; md5: string }> {
+  const sha256Hash = sha256.create();
+  const md5Hash = new SparkMD5.ArrayBuffer();
+  let processedBytes = 0;
+
+  while (processedBytes < data.size) {
+    const chunk = await data.slice(processedBytes, processedBytes + HASH_CHUNK_BYTES).arrayBuffer();
+    sha256Hash.update(new Uint8Array(chunk));
+    md5Hash.append(chunk);
+    processedBytes += chunk.byteLength;
+    onProgress?.({ processedBytes, totalBytes: data.size });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+
+  if (data.size === 0) onProgress?.({ processedBytes: 0, totalBytes: 0 });
   return {
-    sha256: hashArray.map((byte) => byte.toString(16).padStart(2, '0')).join(''),
-    md5: SparkMD5.ArrayBuffer.hash(buffer),
+    sha256: bytesToHex(sha256Hash.digest()),
+    md5: md5Hash.end(),
   };
 }
 

@@ -20,16 +20,16 @@ import {
   BrainCircuit,
   ChevronLeft,
   X,
-  Layers,
   ScanEye,
   AlignLeft,
   BookOpen,
   Shield,
   Archive,
   FlaskConical,
-  Globe2,
   FileSearch,
   Mail,
+  Binary,
+  MapPin,
 } from 'lucide-react';
 import { BrandLogo } from '@/components/BrandLogo';
 
@@ -40,12 +40,15 @@ export type NavTab =
   | 'dashboard'
   | 'admin'
   | 'evidence_room'
+  | 'ghost_recover'
   | 'investigations'
   | 'upload'
+  | 'gps_image_tracker'
   | 'screenshot_detector'
   | 'email_verifier'
   | 'document_forensics'
   | 'image_forensics'
+  | 'image_trace'
   | 'ai_origin'
   | 'video_forensics'
   | 'lip_sync'
@@ -55,7 +58,7 @@ export type NavTab =
   | 'audio_forensics'
   | 'metadata_inspector'
   | 'origin_intelligence'
-  | 'ela_laboratory'
+  | 'steganography_detector'
   | 'comparison'
   | 'backend_processing'
   | 'ai_model_status'
@@ -123,6 +126,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'admin', label: 'Administration', shortLabel: 'Admin', icon: Shield },
         { id: 'investigations', label: 'Case Management', shortLabel: 'Cases', icon: FolderOpen },
         { id: 'evidence_room', label: 'Evidence Files', shortLabel: 'Evidence', icon: Archive },
+        { id: 'ghost_recover', label: 'GhostRecover', shortLabel: 'GhostRecover', icon: ShieldCheck },
         { id: 'history_room', label: 'Investigation History', shortLabel: 'History', icon: BookOpen },
       ],
     },
@@ -131,9 +135,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { id: 'deepfake', label: 'AI Video & Deepfake Lab', shortLabel: 'Deepfake', icon: ScanEye, badge: 'PRO' },
         { id: 'image_forensics', label: 'Image Forensics', shortLabel: 'Image', icon: ImageIcon },
-        { id: 'ela_laboratory', label: 'ELA Laboratory', shortLabel: 'ELA', icon: Layers },
+        { id: 'image_trace', label: 'Image Trace', shortLabel: 'Image Trace', icon: FileSearch },
+        { id: 'gps_image_tracker', label: 'GPS Image Tracker', shortLabel: 'GPS Tracker', icon: MapPin },
         { id: 'ai_origin', label: 'AI Image Detection', shortLabel: 'AI Image', icon: BrainCircuit },
-        { id: 'origin_intelligence', label: 'Media Origin Intelligence', shortLabel: 'Origin Intel', icon: Globe2 },
+        { id: 'steganography_detector', label: 'Steganography Detector', shortLabel: 'Stego', icon: Binary, badge: 'NEW' },
         { id: 'video_forensics', label: 'Video Forensics', shortLabel: 'Video', icon: Video },
         { id: 'lip_sync', label: 'Audio–Video Timing', shortLabel: 'AV Timing', icon: Activity },
         { id: 'audio_forensics', label: 'Audio Forensics', shortLabel: 'Audio', icon: Music },
@@ -177,14 +182,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const workspaceTabs: Record<string, NavTab[]> = {
-    lab: ['upload', 'batch', 'screenshot_detector', 'email_verifier', 'deepfake', 'image_forensics', 'ela_laboratory', 'ai_origin', 'origin_intelligence', 'video_forensics', 'lip_sync', 'audio_forensics', 'signature_compare', 'comparison', 'photo_video_match', 'document_forensics'],
+    lab: ['upload', 'batch', 'screenshot_detector', 'email_verifier', 'deepfake', 'image_forensics', 'image_trace', 'gps_image_tracker', 'ai_origin', 'steganography_detector', 'video_forensics', 'lip_sync', 'audio_forensics', 'signature_compare', 'comparison', 'photo_video_match', 'document_forensics'],
     admin: ['admin', 'investigations', 'case_relationships', 'services', 'ai_model_status', 'backend_processing', 'settings', 'privacy'],
-    evidence_room: ['evidence_room', 'certificates', 'timeline', 'chain_of_custody'],
+    evidence_room: ['evidence_room', 'ghost_recover', 'certificates', 'timeline', 'chain_of_custody'],
     history_room: ['history_room', 'reports', 'findings'],
   };
   const currentWorkspace = currentTab === 'admin' || currentTab === 'investigations' || currentTab === 'case_relationships' || currentTab === 'settings' || currentTab === 'privacy' || currentTab === 'services' || currentTab === 'ai_model_status' || currentTab === 'backend_processing'
     ? 'admin'
-    : currentTab === 'evidence_room' || currentTab === 'certificates' || currentTab === 'timeline' || currentTab === 'chain_of_custody'
+    : currentTab === 'evidence_room' || currentTab === 'ghost_recover' || currentTab === 'certificates' || currentTab === 'timeline' || currentTab === 'chain_of_custody'
     ? 'evidence_room'
     : currentTab === 'history_room' || currentTab === 'reports' || currentTab === 'findings'
     ? 'history_room'

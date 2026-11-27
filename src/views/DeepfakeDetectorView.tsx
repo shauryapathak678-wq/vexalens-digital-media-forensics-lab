@@ -4,6 +4,7 @@ import {
   EvidenceItem,
   AnalysisFinding,
   NormalizedDetectorOutput,
+  DetectorSpatialRegion,
   MultiModelComparisonSummary,
   VideoDeepfakeScanResult,
   FrameAnalysisResult,
@@ -11,6 +12,7 @@ import {
   FindingSeverity,
 } from '@/types/forensics';
 import { AIImageDeepfakeLab } from '@/components/forensics/AIImageDeepfakeLab';
+import { RoyalPageFrame } from '@/components/common/RoyalPageFrame';
 import {
   getDefaultDetectorAdapters,
   evaluateMultiModelConsensus,
@@ -21,19 +23,27 @@ import {
   validateVideoBitstream,
 } from '@/lib/forensics/videoScanner';
 import {
-  analyzeSightengineDeepfake,
-  fetchSightengineCredentialsStatus,
-  updateSightengineCredentials,
-  type SightengineDeepfakeResult,
-  type SightengineCredentialsStatus,
-} from '@/lib/forensics/sightengineDeepfake';
+  analyzeDeepSafeVideoFrames,
+  DEEPSAFE_VIDEO_FRAME_LIMIT,
+  selectDeepSafeVideoFrames,
+  formatDeepSafeScore,
+  getDeepSafeLogScale,
+  mapDeepSafeScoreToLogY,
+  DEEPSAFE_MODEL_VERSION,
+  DEEPSAFE_PROVIDER_REVISION,
+  type DeepSafeImageAnalysis,
+  type DeepSafeModelId,
+} from '@/lib/forensics/deepsafeImageDetector';
+import {
+  buildDeepSafeVideoAssessment,
+  type DeepSafeVideoAssessmentReport,
+} from '@/lib/forensics/deepsafeVideoAssessment';
 import { inspectC2PAManifest } from '@/lib/forensics/c2pa';
 import { addDerivedArtifact } from '@/lib/storage';
 import {
   ScanEye,
   ShieldCheck,
   AlertTriangle,
-  Layers,
   Sparkles,
   Cpu,
   Clock,
@@ -57,8 +67,6 @@ import {
   Sliders,
   Split,
   Eye,
-  Key,
-  Settings,
 } from 'lucide-react';
 
 interface DeepfakeDetectorViewProps {
@@ -75,6 +83,90 @@ interface DeepfakeDetectorViewProps {
   onAddFinding: (finding: Omit<AnalysisFinding, 'id' | 'createdAt'>) => void;
   onNavigateTab?: (tab: string) => void;
 }
+
+interface DeepSafeVideoFrameResult {
+  frame: FrameAnalysisResult;
+  analysis?: DeepSafeImageAnalysis;
+  error?: string;
+}
+
+const DEEPSAFE_VIDEO_MODEL_SERIES: {
+  id: DeepSafeModelId;
+  label: string;
+  color: string;
+  textClass: string;
+}[] = [
+  {
+    id: 'npr_deepfakedetection',
+    label: 'NPR Deepfake Detection',
+    color: '#22d3ee',
+    textClass: 'text-cyan-300',
+  },
+  {
+    id: 'universalfakedetect',
+    label: 'UniversalFakeDetect',
+    color: '#c084fc',
+    textClass: 'text-violet-300',
+  },
+];
+
+function getDeepSafeVideoScore(
+  result: DeepSafeVideoFrameResult | undefined,
+  modelId: DeepSafeModelId,
+): number | null {
+  const model = result?.analysis?.models[modelId];
+  return model?.status === 'completed' && model.score !== null ? model.score : null;
+}
+
+interface LocalizationImageProps {
+  imageUrl: string;
+  alt: string;
+  regions: DetectorSpatialRegion[];
+  overlayOpacity: number;
+  showOverlay: boolean;
+  maxHeight: number;
+  zoom: number;
+}
+
+const LocalizationImage: React.FC<LocalizationImageProps> = ({
+  imageUrl,
+  alt,
+  regions,
+  overlayOpacity,
+  showOverlay,
+  maxHeight,
+  zoom,
+}) => (
+  <div
+    className="relative inline-block max-w-full leading-none transition-transform duration-150"
+    style={{ transform: `scale(${zoom})` }}
+  >
+    <img
+      src={imageUrl}
+      alt={alt}
+      className="block rounded"
+      style={{ maxHeight, maxWidth: '100%', objectFit: 'contain' }}
+    />
+    {showOverlay && regions.map((region, index) => (
+      <div
+        key={region.id}
+        aria-hidden="true"
+        className="absolute border-2 border-cyan-300 bg-cyan-400/20"
+        style={{
+          left: `${region.xPct}%`,
+          top: `${region.yPct}%`,
+          width: `${region.widthPct}%`,
+          height: `${region.heightPct}%`,
+          opacity: overlayOpacity / 100,
+        }}
+      >
+        <span className="absolute -top-5 left-0 whitespace-nowrap rounded bg-slate-950/95 px-1 py-0.5 text-[9px] font-mono text-cyan-200">
+          ELA {index + 1}: {region.label}
+        </span>
+      </div>
+    ))}
+  </div>
+);
 
 export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
   evidenceList,
@@ -106,9 +198,10 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
   const [consensusSummary, setConsensusSummary] = useState<MultiModelComparisonSummary | null>(null);
   const [c2paResult, setC2paResult] = useState<C2PAManifestResult | null>(null);
   const [imageZoom, setImageZoom] = useState(1);
-  const [overlayMode, setOverlayMode] = useState<'side_by_side' | 'overlay' | 'split'>('side_by_side');
+  const [overlayMode, setOverlayMode] = useState<'side_by_side' | 'overlay'>('side_by_side');
   const [overlayOpacity, setOverlayOpacity] = useState(60);
-  const [selectedOverlayRegion, setSelectedOverlayRegion] = useState<{ x: number; y: number; label: string } | null>(null);
+  const elaLocalization = detectorOutputs.find((output) => output.adapterId === 'ela-residual-v2')?.spatialAnalysis;
+  const localizedRegions = elaLocalization?.regions ?? [];
 
   // Truth Reconstruction state for selected finding
   const [truthFactType, setTruthFactType] = useState<'observed_fact' | 'model_prediction' | 'investigator_conclusion'>('model_prediction');
@@ -120,70 +213,21 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
   // ========================================================
   const [videoScanRunning, setVideoScanRunning] = useState(false);
   const [videoScanResult, setVideoScanResult] = useState<VideoDeepfakeScanResult | null>(null);
+  const [videoScanError, setVideoScanError] = useState<string | null>(null);
+  const [deepSafeVideoRunning, setDeepSafeVideoRunning] = useState(false);
+  const [deepSafeVideoProgress, setDeepSafeVideoProgress] = useState<{ current: number; total: number } | null>(null);
+  const [deepSafeVideoResults, setDeepSafeVideoResults] = useState<DeepSafeVideoFrameResult[]>([]);
+  const [deepSafeVideoError, setDeepSafeVideoError] = useState<string | null>(null);
+  const [deepSafeVideoAssessment, setDeepSafeVideoAssessment] = useState<DeepSafeVideoAssessmentReport | null>(null);
+  const [deepSafeVideoReportSaved, setDeepSafeVideoReportSaved] = useState(false);
+  const [deepSafeVideoSampleCount, setDeepSafeVideoSampleCount] = useState(1);
   const [samplingInterval, setSamplingInterval] = useState<number>(1.0);
   const [selectedVideoFrame, setSelectedVideoFrame] = useState<FrameAnalysisResult | null>(null);
   const [videoCurrentTime, setVideoCurrentTime] = useState(0);
   const [isVideoPlaying, setIsVideoPlaying] = useState(false);
-  const [sightengineConsent, setSightengineConsent] = useState(false);
-  const [sightengineRunning, setSightengineRunning] = useState(false);
-  const [sightengineResult, setSightengineResult] = useState<SightengineDeepfakeResult | null>(null);
-  const [sightengineError, setSightengineError] = useState<string | null>(null);
-  const [sightengineCredStatus, setSightengineCredStatus] = useState<SightengineCredentialsStatus>({
-    configured: true,
-    hasUser: true,
-    hasSecret: true,
-    maskedUser: '78...46',
-    maskedSecret: 'mXMk...fbNW',
-  });
-  const [showSightengineConfig, setShowSightengineConfig] = useState(false);
-  const [sightengineUserInput, setSightengineUserInput] = useState('781876146');
-  const [sightengineSecretInput, setSightengineSecretInput] = useState('mXMktafFVLZHinCiVsN6F4ymKaodfbNW');
-  const [sightengineSaving, setSightengineSaving] = useState(false);
-  const [sightengineSaveNotice, setSightengineSaveNotice] = useState<string | null>(null);
   const videoPlayerRef = useRef<HTMLVideoElement>(null);
-  const sightengineRunId = useRef(0);
-
-  useEffect(() => {
-    fetchSightengineCredentialsStatus()
-      .then((status) => {
-        setSightengineCredStatus(status);
-        if (!status.configured) {
-          setShowSightengineConfig(true);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  const handleSaveSightengineCredentials = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!sightengineUserInput.trim() && !sightengineSecretInput.trim()) return;
-    setSightengineSaving(true);
-    setSightengineSaveNotice(null);
-    try {
-      const res = await updateSightengineCredentials(sightengineUserInput.trim(), sightengineSecretInput.trim());
-      const updatedStatus = await fetchSightengineCredentialsStatus();
-      setSightengineCredStatus(updatedStatus);
-      setSightengineSaveNotice(res.message || 'Sightengine credentials saved successfully.');
-      setSightengineError(null);
-      if (updatedStatus.configured) {
-        setTimeout(() => setShowSightengineConfig(false), 2000);
-      }
-    } catch (err) {
-      setSightengineSaveNotice(err instanceof Error ? err.message : 'Failed to save credentials.');
-    } finally {
-      setSightengineSaving(false);
-    }
-  };
-  const selectedSightengineFrame = selectedVideoFrame && sightengineResult
-    ? sightengineResult.frames
-      .filter((frame): frame is SightengineDeepfakeResult['frames'][number] & { positionSec: number } =>
-        frame.positionSec !== null
-      )
-      .sort((left, right) =>
-        Math.abs(left.positionSec - selectedVideoFrame.timeSec) -
-        Math.abs(right.positionSec - selectedVideoFrame.timeSec)
-      )[0]
-    : undefined;
+  const deepSafeVideoRunId = useRef(0);
+  const deepSafeVideoAnalysisCache = useRef(new Map<string, DeepSafeVideoFrameResult>());
 
   // Auto-run analysis when active item changes
   useEffect(() => {
@@ -198,194 +242,15 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
   }, [activeItem?.id, activeItem?.previewUrl]);
 
   useEffect(() => {
-    sightengineRunId.current += 1;
-    setSightengineConsent(false);
-    setSightengineResult(null);
-    setSightengineError(null);
-    setSightengineRunning(false);
+    deepSafeVideoRunId.current += 1;
+    setDeepSafeVideoResults([]);
+    setDeepSafeVideoError(null);
+    setDeepSafeVideoAssessment(null);
+    setDeepSafeVideoReportSaved(false);
+    setDeepSafeVideoProgress(null);
+    setDeepSafeVideoRunning(false);
+    deepSafeVideoAnalysisCache.current.clear();
   }, [activeItem?.id]);
-
-  const runSightengineDeepfake = async (item: EvidenceItem) => {
-    if (!sightengineConsent || item.mediaType !== 'image' && item.mediaType !== 'video') return;
-
-    const runId = ++sightengineRunId.current;
-    setSightengineResult(null);
-    setSightengineError(null);
-    setSightengineRunning(true);
-    try {
-      const result = await analyzeSightengineDeepfake(item.previewUrl, item.fileName, item.mediaType);
-      if (sightengineRunId.current === runId) setSightengineResult(result);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Sightengine deepfake analysis failed.';
-      if (sightengineRunId.current === runId) setSightengineError(message);
-      console.error('[Sightengine] Deepfake analysis failed:', message);
-    } finally {
-      if (sightengineRunId.current === runId) setSightengineRunning(false);
-    }
-  };
-
-  const renderSightenginePanel = () => (
-    <div className="p-4 bg-slate-900 rounded-2xl border border-cyan-900/70 space-y-3">
-      <div className="flex items-center justify-between gap-3">
-        <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
-          Sightengine Face-Manipulation Deepfake Check
-        </span>
-        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-          sightengineRunning
-            ? 'bg-amber-950 border-amber-700 text-amber-200'
-            : sightengineError
-              ? 'bg-rose-950 border-rose-700 text-rose-200'
-              : sightengineResult
-                ? 'bg-emerald-950 border-emerald-700 text-emerald-200'
-                : 'bg-slate-800 border-slate-700 text-slate-400'
-        }`}>
-          {sightengineRunning ? 'Analyzing' : sightengineError ? 'Unavailable' : sightengineResult ? 'Complete' : 'Not sent'}
-        </span>
-      </div>
-
-      <div className="flex items-end gap-2">
-        <span className="text-3xl font-black text-cyan-300">
-          {sightengineResult?.score !== null && sightengineResult?.score !== undefined
-            ? `${(sightengineResult.score * 100).toFixed(1)}%`
-            : '--'}
-        </span>
-        <span className="pb-1 text-xs text-slate-400">deepfake confidence</span>
-      </div>
-
-      <p className="text-xs text-slate-400 leading-relaxed">
-        Detects face swaps or AI-modified faces in photographic media. It does not determine whether an entire image or video was AI-generated.
-        For video, this check requests both face-deepfake and AI-generated-video models, with Sightengine-sampled frame scores. Synchronous checks support clips under one minute.
-      </p>
-
-      {sightengineResult && (
-        <p className="text-[11px] text-slate-400">
-          {sightengineResult.score === null
-            ? 'Sightengine returned frame-level results but no video-level face-deepfake score.'
-            : sightengineResult.score >= 0.5
-              ? 'Score is at or above the provider’s 0.5 reference threshold; corroborate before drawing conclusions.'
-              : 'Score is below the provider’s 0.5 reference threshold; this does not prove the media is authentic.'}
-          {sightengineResult.requestId ? ` Request: ${sightengineResult.requestId}` : ''}
-        </p>
-      )}
-      {sightengineError && (
-        <p role="alert" className="text-xs text-rose-300">{sightengineError}</p>
-      )}
-
-      {/* Credentials Status & Quick Configuration */}
-      <div className="pt-1 pb-1">
-        <div className="flex items-center justify-between text-xs">
-          <div className="flex items-center gap-1.5">
-            <Key className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="text-slate-400">Sightengine Credentials:</span>
-            {sightengineCredStatus?.configured ? (
-              <span className="text-[11px] font-mono text-emerald-400 bg-emerald-950/60 border border-emerald-800 px-2 py-0.5 rounded">
-                Configured ({sightengineCredStatus.maskedUser})
-              </span>
-            ) : sightengineCredStatus?.hasSecret ? (
-              <span className="text-[11px] font-mono text-amber-300 bg-amber-950/60 border border-amber-800 px-2 py-0.5 rounded">
-                API Secret set · API User ID required
-              </span>
-            ) : (
-              <span className="text-[11px] font-mono text-rose-300 bg-rose-950/60 border border-rose-800 px-2 py-0.5 rounded">
-                Not configured
-              </span>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowSightengineConfig(!showSightengineConfig)}
-            className="text-[11px] text-cyan-400 hover:text-cyan-300 underline font-mono flex items-center gap-1"
-          >
-            <Settings className="w-3 h-3" />
-            {showSightengineConfig ? 'Hide Config' : 'Configure API Keys'}
-          </button>
-        </div>
-
-        {showSightengineConfig && (
-          <form
-            onSubmit={handleSaveSightengineCredentials}
-            className="mt-3 p-3 bg-slate-950/90 rounded-xl border border-slate-800 space-y-2.5 text-xs animate-fadeIn"
-          >
-            <div className="text-[11px] text-slate-300 leading-relaxed">
-              Sightengine requires both an <b>API User</b> (numeric ID) and an <b>API Secret</b> from your{' '}
-              <a
-                href="https://dashboard.sightengine.com/api-credentials"
-                target="_blank"
-                rel="noreferrer"
-                className="text-cyan-400 hover:underline inline-flex items-center gap-0.5"
-              >
-                Sightengine Dashboard <ExternalLink className="w-2.5 h-2.5" />
-              </a>.
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <div>
-                <label className="block text-[10px] font-mono text-slate-400 uppercase mb-1">
-                  Sightengine API User (numeric)
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. 1049281729"
-                  value={sightengineUserInput}
-                  onChange={(e) => setSightengineUserInput(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-cyan-400"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-mono text-slate-400 uppercase mb-1">
-                  Sightengine API Secret
-                </label>
-                <input
-                  type="password"
-                  placeholder="API Secret"
-                  value={sightengineSecretInput}
-                  onChange={(e) => setSightengineSecretInput(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-cyan-400"
-                />
-              </div>
-            </div>
-            <div className="flex items-center justify-between pt-1">
-              <button
-                type="submit"
-                disabled={sightengineSaving}
-                className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs disabled:opacity-50 transition"
-              >
-                {sightengineSaving ? 'Saving...' : 'Save & Activate Credentials'}
-              </button>
-              {sightengineSaveNotice && (
-                <span className="text-[11px] text-emerald-300">{sightengineSaveNotice}</span>
-              )}
-            </div>
-          </form>
-        )}
-      </div>
-
-      <label className="flex items-start gap-2 text-xs text-slate-300">
-        <input
-          type="checkbox"
-          checked={sightengineConsent}
-          onChange={(event) => setSightengineConsent(event.target.checked)}
-          className="mt-0.5 accent-cyan-400"
-        />
-        <span>I consent to sending this selected evidence file to Sightengine for external analysis.</span>
-      </label>
-      <button
-        type="button"
-        onClick={() => {
-          if (activeItem) void runSightengineDeepfake(activeItem);
-        }}
-        disabled={
-          sightengineRunning ||
-          !sightengineConsent ||
-          !activeItem?.previewUrl ||
-          (labMode !== 'image' && labMode !== 'video') ||
-          activeItem.mediaType !== labMode
-        }
-        className="px-3 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 disabled:border-slate-700 font-bold text-xs border border-cyan-500 transition"
-      >
-        {sightengineRunning ? 'Checking with Sightengine...' : 'Run Sightengine Check'}
-      </button>
-    </div>
-  );
 
   // ========================================================
   // IMAGE ANALYSIS RUNNER
@@ -393,6 +258,8 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
   const runImageForensicsSuite = async () => {
     if (!activeItem || !activeItem.previewUrl) return;
     setAdaptersRunning(true);
+    setDetectorOutputs([]);
+    setConsensusSummary(null);
     setRecordedSuccessNotice(null);
 
     try {
@@ -434,13 +301,6 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
       setDetectorOutputs(results);
       const consensus = evaluateMultiModelConsensus(activeItem.id, results);
       setConsensusSummary(consensus);
-
-      // Default selected suspicious region from first anomaly if present
-      setSelectedOverlayRegion({
-        x: 48,
-        y: 42,
-        label: 'Central Facial Chroma Residual (Observed Variance Cluster)',
-      });
     } catch (err) {
       console.error('Image forensics suite error:', err);
     } finally {
@@ -453,7 +313,17 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
   // ========================================================
   const runVideoForensicsScan = async () => {
     if (!activeItem || !activeItem.previewUrl) return;
+    deepSafeVideoRunId.current += 1;
+    setDeepSafeVideoRunning(false);
+    setDeepSafeVideoProgress(null);
+    setDeepSafeVideoResults([]);
+    setDeepSafeVideoError(null);
+    setDeepSafeVideoAssessment(null);
+    setDeepSafeVideoReportSaved(false);
+    setDeepSafeVideoProgress(null);
     setVideoScanRunning(true);
+    setVideoScanResult(null);
+    setVideoScanError(null);
     setRecordedSuccessNotice(null);
 
     try {
@@ -482,9 +352,452 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
       });
     } catch (err) {
       console.error('Video forensics scan failed:', err);
+      setVideoScanError(err instanceof Error ? err.message : 'The video frame scan failed.');
     } finally {
       setVideoScanRunning(false);
     }
+  };
+
+  const recordDeepSafeVideoAssessment = (results: DeepSafeVideoFrameResult[]) => {
+    if (!activeItem || activeItem.mediaType !== 'video') return;
+
+    const report = buildDeepSafeVideoAssessment(
+      activeItem.fileName,
+      results,
+      new Date().toISOString(),
+    );
+    setDeepSafeVideoAssessment(report);
+    onAddFinding({
+      investigationId: activeItem.investigationId,
+      evidenceId: activeItem.id,
+      title: 'DeepSafe video assessment — inconclusive',
+      severity: 'inconclusive',
+      category: 'synthetic_deepfake',
+      observedEvidence: [
+        `Video: ${activeItem.fileName}`,
+        `Evidence ID: ${activeItem.id}`,
+        `Final forensic assessment: ${report.assessment}`,
+        `Frames with an analysis response: ${report.analyzedFrameCount}/${report.frameCount}`,
+        `Analysis timestamp: ${report.analysisTimestamp}`,
+        ...report.frameDetails,
+      ].join('\n'),
+      simpleExplanation: report.observation,
+      technicalExplanation: [
+        `Final assessment: ${report.assessment}`,
+        `Model agreement: ${report.modelAgreement}`,
+        ...report.reasoning.map((reason) => `- ${reason}`),
+        '',
+        'Individual frame results:',
+        ...report.frameDetails,
+        '',
+        `Original video SHA-256: ${activeItem.sha256Hash}`,
+      ].join('\n'),
+      methodReliability: 'The available model scores are uncalibrated and no decision threshold or video-level accuracy has been validated for this use.',
+      potentialFalsePositives: 'Frame content, face visibility, resizing, compression, lighting, and motion can affect image-model scores.',
+      unresolvedQuestions: 'The results do not establish whether the video is authentic, AI-generated, or face-swapped.',
+      recommendedNextSteps: 'Review the listed frames and timestamps, examine provenance, and corroborate with independent forensic evidence.',
+      detectionMethod: 'DeepSafe NPR and UniversalFakeDetect sampled-frame screening',
+      detectorVersion: `${DEEPSAFE_PROVIDER_REVISION}; NPR ${DEEPSAFE_MODEL_VERSION}; UniversalFakeDetect ${DEEPSAFE_MODEL_VERSION}`,
+      scoreInterpretation: 'Uncalibrated sigmoid fake-class scores; not calibrated probabilities of video origin.',
+      limitations: report.limitations.join(' '),
+      evidenceLabel: 'model_prediction',
+      sourceSha256: activeItem.sha256Hash,
+    });
+    setDeepSafeVideoReportSaved(true);
+  };
+
+  const runDeepSafeVideoAnalysis = async () => {
+    if (!activeItem || activeItem.mediaType !== 'video' || !videoScanResult) return;
+
+    const frames = selectDeepSafeVideoFrames(videoScanResult.perFrameResults, deepSafeVideoSampleCount);
+    if (frames.length === 0) {
+      setDeepSafeVideoError('Run the video frame scan first; no analyzed keyframe images are available.');
+      return;
+    }
+
+    const runId = ++deepSafeVideoRunId.current;
+    const getCacheKey = (frame: FrameAnalysisResult) =>
+      `${activeItem.id}:${frame.sha256.toLowerCase()}`;
+    const cachedResults = new Map(
+      frames.flatMap((frame) => {
+        const cached = deepSafeVideoAnalysisCache.current.get(getCacheKey(frame));
+        return cached ? [[getCacheKey(frame), { ...cached, frame } as DeepSafeVideoFrameResult]] : [];
+      }),
+    );
+    const framesToAnalyze = frames.filter((frame) => !cachedResults.has(getCacheKey(frame)));
+    setDeepSafeVideoResults(frames.map((frame) =>
+      cachedResults.get(getCacheKey(frame)) || { frame },
+    ));
+    setDeepSafeVideoError(null);
+    setDeepSafeVideoAssessment(null);
+    setDeepSafeVideoReportSaved(false);
+    setDeepSafeVideoProgress({ current: frames.length - framesToAnalyze.length, total: frames.length });
+    if (framesToAnalyze.length === 0) {
+      setDeepSafeVideoProgress(null);
+      try {
+        const cachedFrameResults = frames
+          .map((frame) => cachedResults.get(getCacheKey(frame)))
+          .filter((result): result is DeepSafeVideoFrameResult => result !== undefined);
+        if (cachedFrameResults.length !== frames.length) {
+          throw new Error('Some selected cached frame results are missing.');
+        }
+        recordDeepSafeVideoAssessment(cachedFrameResults);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'The DeepSafe assessment report could not be saved.';
+        setDeepSafeVideoError(`Cached analysis is available, but its report could not be saved: ${message}`);
+      }
+      return;
+    }
+    setDeepSafeVideoRunning(true);
+    let assessmentResults: DeepSafeVideoFrameResult[] | null = null;
+
+    try {
+      const batchResults = await analyzeDeepSafeVideoFrames(
+        activeItem.investigationId,
+        activeItem.id,
+        framesToAnalyze,
+      );
+      if (deepSafeVideoRunId.current !== runId) return;
+
+      const resultsByHash = new Map(cachedResults);
+      for (const result of batchResults) {
+        const cacheKey = getCacheKey(result.frame);
+        resultsByHash.set(cacheKey, result);
+        if (result.analysis?.processing_status === 'completed') {
+          deepSafeVideoAnalysisCache.current.set(cacheKey, result);
+        }
+      }
+
+      const results = frames.map((frame) =>
+        resultsByHash.get(getCacheKey(frame)) || { frame, error: 'DeepSafe returned no result for this frame.' },
+      );
+      setDeepSafeVideoResults(results);
+      assessmentResults = results;
+      setDeepSafeVideoError(results.find((result) => result.error)?.error || null);
+      setDeepSafeVideoProgress({ current: frames.length, total: frames.length });
+      const hasAnyScores = results.some((result) =>
+        DEEPSAFE_VIDEO_MODEL_SERIES.some((model) => getDeepSafeVideoScore(result, model.id) !== null),
+      );
+      if (!hasAnyScores && results.every((result) => !result.error) && deepSafeVideoRunId.current === runId) {
+        setDeepSafeVideoError('DeepSafe did not return usable scores for these sampled frames.');
+      }
+    } catch (error) {
+      if (deepSafeVideoRunId.current !== runId) return;
+      const message = error instanceof Error ? error.message : 'DeepSafe video frame analysis failed.';
+      const failure = /signal timed out|timed out|timeout/i.test(message)
+        ? 'DeepSafe video-frame analysis timed out. Confirm both models are loaded and retry.'
+        : message;
+      const results = frames.map((frame) => {
+        const cached = cachedResults.get(getCacheKey(frame));
+        return cached || { frame, error: failure };
+      });
+      console.error('[DeepSafe video] Frame batch analysis failed:', failure);
+      setDeepSafeVideoResults(results);
+      assessmentResults = results;
+      setDeepSafeVideoError(failure);
+    } finally {
+      if (deepSafeVideoRunId.current === runId) {
+        setDeepSafeVideoRunning(false);
+        setDeepSafeVideoProgress(null);
+      }
+    }
+
+    if (deepSafeVideoRunId.current === runId && assessmentResults) {
+      try {
+        recordDeepSafeVideoAssessment(assessmentResults);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'The DeepSafe assessment report could not be saved.';
+        setDeepSafeVideoError(`Analysis completed, but its report could not be saved: ${message}`);
+      }
+    }
+  };
+
+  const renderDeepSafeVideoPanel = () => {
+    const chartLeft = 54;
+    const chartRight = 620;
+    const chartTop = 20;
+    const chartBottom = 180;
+    const durationSec = videoScanResult?.videoDurationSec || 0;
+    const selectedFrameCount = selectDeepSafeVideoFrames(
+      videoScanResult?.perFrameResults || [],
+      deepSafeVideoSampleCount,
+    ).length;
+    const scoredFrameCount = deepSafeVideoResults.filter((result) =>
+      DEEPSAFE_VIDEO_MODEL_SERIES.some((model) => getDeepSafeVideoScore(result, model.id) !== null),
+    ).length;
+    const plottedScores = deepSafeVideoResults.flatMap((result) =>
+      DEEPSAFE_VIDEO_MODEL_SERIES.flatMap((model) => {
+        const score = getDeepSafeVideoScore(result, model.id);
+        return score === null ? [] : [score];
+      }),
+    );
+    const { minExponent, tickValues } = getDeepSafeLogScale(plottedScores);
+    const xForTime = (timeSec: number) =>
+      chartLeft + (durationSec > 0
+        ? Math.max(0, Math.min(1, timeSec / durationSec)) * (chartRight - chartLeft)
+        : 0);
+    const yForScore = (score: number) =>
+      mapDeepSafeScoreToLogY(score, minExponent, chartTop, chartBottom);
+
+    return (
+      <div data-royal-tilt className="p-4 bg-slate-900 rounded-2xl border border-cyan-900/70 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-cyan-400" />
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              DeepSafe Keyframe Deepfake Model Screening
+            </h3>
+          </div>
+          <div className="flex items-center gap-2">
+            <label htmlFor="deepsafe-video-sample-count" className="text-[10px] text-slate-400">
+              Frames
+            </label>
+            <select
+              id="deepsafe-video-sample-count"
+              aria-label="DeepSafe video sample count"
+              value={deepSafeVideoSampleCount}
+              disabled={deepSafeVideoRunning || videoScanRunning}
+              onChange={(event) => setDeepSafeVideoSampleCount(Number(event.target.value))}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-200"
+            >
+              {Array.from({ length: DEEPSAFE_VIDEO_FRAME_LIMIT }, (_, index) => index + 1).map((count) => (
+                <option key={count} value={count}>{count}</option>
+              ))}
+            </select>
+            <span className="text-[10px] font-mono text-slate-400">
+              {scoredFrameCount}/{selectedFrameCount || deepSafeVideoSampleCount} scored
+            </span>
+          </div>
+        </div>
+
+        <p className="text-xs text-slate-400 leading-relaxed">
+          NPR and UniversalFakeDetect run independently on up to {DEEPSAFE_VIDEO_FRAME_LIMIT} evenly spaced JPEG or PNG frames
+          already extracted in this browser. Only selected frame images are sent to the private DeepSafe service;
+          the original video is not sent for inference. Scores are uncalibrated image-model outputs, not probabilities
+          or a validated video verdict. No score aggregation is performed. The default is one frame for a quicker
+          screen; selecting more frames increases coverage and analysis time.
+        </p>
+
+        <button
+          type="button"
+          onClick={() => void runDeepSafeVideoAnalysis()}
+          disabled={
+            !videoScanResult?.perFrameResults.length ||
+            deepSafeVideoRunning ||
+            videoScanRunning ||
+            !activeItem ||
+            activeItem.mediaType !== 'video'
+          }
+          className="px-3 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-bold text-xs transition"
+        >
+          {deepSafeVideoRunning
+            ? `Analyzing frame ${deepSafeVideoProgress?.current || 1} of ${deepSafeVideoProgress?.total || DEEPSAFE_VIDEO_FRAME_LIMIT}...`
+            : 'Run DeepSafe Frame Scan'}
+        </button>
+
+        {deepSafeVideoError && (
+          <p role="alert" className="text-xs text-rose-300">{deepSafeVideoError}</p>
+        )}
+
+        <div className="rounded-xl border border-slate-800 bg-slate-950 p-2">
+          <svg
+            viewBox="0 0 640 220"
+            className="w-full h-auto"
+            role="img"
+            aria-label="Graph of separate uncalibrated DeepSafe fake-class scores by sampled video time on a logarithmic vertical scale"
+          >
+            {tickValues.map((score) => {
+              const y = yForScore(score);
+              return (
+                <g key={score}>
+                  <line
+                    x1={chartLeft}
+                    y1={y}
+                    x2={chartRight}
+                    y2={y}
+                    stroke="#334155"
+                  />
+                  <text x="44" y={y + 4} textAnchor="end" fill="#94a3b8" fontSize="10">
+                    {formatDeepSafeScore(score)}
+                  </text>
+                </g>
+              );
+            })}
+            <line x1={chartLeft} y1={chartTop} x2={chartLeft} y2={chartBottom} stroke="#64748b" />
+            <line x1={chartLeft} y1={chartBottom} x2={chartRight} y2={chartBottom} stroke="#64748b" />
+            <text x="44" y={chartBottom + 4} textAnchor="end" fill="#94a3b8" fontSize="10">0</text>
+            <text x={chartLeft} y="202" fill="#94a3b8" fontSize="10">0s</text>
+            <text x={chartRight} y="202" textAnchor="end" fill="#94a3b8" fontSize="10">
+              {durationSec.toFixed(1)}s
+            </text>
+            {deepSafeVideoResults.slice(1).flatMap((result, index) => {
+              const previous = deepSafeVideoResults[index];
+              return DEEPSAFE_VIDEO_MODEL_SERIES.map((series) => {
+                const previousScore = getDeepSafeVideoScore(previous, series.id);
+                const currentScore = getDeepSafeVideoScore(result, series.id);
+                if (previousScore === null || currentScore === null) return null;
+                return (
+                  <line
+                    key={`${series.id}-${previous.frame.frameIndex}-${result.frame.frameIndex}`}
+                    x1={xForTime(previous.frame.timeSec)}
+                    y1={yForScore(previousScore)}
+                    x2={xForTime(result.frame.timeSec)}
+                    y2={yForScore(currentScore)}
+                    stroke={series.color}
+                    strokeWidth="2"
+                  />
+                );
+              });
+            })}
+            {deepSafeVideoResults.flatMap((result) =>
+              DEEPSAFE_VIDEO_MODEL_SERIES.map((series) => {
+                const score = getDeepSafeVideoScore(result, series.id);
+                if (score === null) return null;
+                return (
+                  <circle
+                    key={`${series.id}-${result.frame.frameIndex}`}
+                    cx={xForTime(result.frame.timeSec)}
+                    cy={yForScore(score)}
+                    r="4"
+                    fill={series.color}
+                  >
+                    <title>
+                      {`${series.label}, ${result.frame.formattedTime}: ${formatDeepSafeScore(score)}`}
+                    </title>
+                  </circle>
+                );
+              }),
+            )}
+          </svg>
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1 px-2 text-[10px]">
+            {DEEPSAFE_VIDEO_MODEL_SERIES.map((series) => (
+              <span key={series.id} className={`inline-flex items-center gap-1.5 ${series.textClass}`}>
+                <span className="w-2 h-2 rounded-full" style={{ backgroundColor: series.color }} />
+                {series.label}
+              </span>
+            ))}
+            <span className="text-slate-400">Log vertical axis · uncalibrated raw fake-class score · 0 at baseline</span>
+          </div>
+        </div>
+
+        {deepSafeVideoAssessment && (
+          <section aria-label="DeepSafe forensic assessment" className="rounded-xl border border-amber-900/70 bg-slate-950 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-bold text-amber-200">{deepSafeVideoAssessment.assessment}</h4>
+                <p className="mt-1 text-xs leading-relaxed text-slate-300">{deepSafeVideoAssessment.observation}</p>
+              </div>
+              <button
+                type="button"
+                disabled={!deepSafeVideoReportSaved}
+                onClick={() => onNavigateTab?.('reports')}
+                className="shrink-0 rounded-lg border border-cyan-800 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-950 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {deepSafeVideoReportSaved ? 'Open investigation report' : 'Report not saved'}
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              {deepSafeVideoAssessment.modelAgreement}
+            </p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {Object.values(deepSafeVideoAssessment.modelSummaries).map((model) => (
+                <div key={model.label} className="rounded-lg border border-slate-800 p-3">
+                  <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-200">
+                    <span>{model.label}</span>
+                    <span className="text-[10px] font-normal text-slate-400">
+                      {model.consistency} · {model.scoreCount} score{model.scoreCount === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-400">{model.summary}</p>
+                </div>
+              ))}
+            </div>
+            <details className="text-xs text-slate-400">
+              <summary className="cursor-pointer">Assessment reasoning and limitations</summary>
+              <ul className="mt-2 list-disc space-y-1 pl-5">
+                {[...deepSafeVideoAssessment.reasoning, ...deepSafeVideoAssessment.limitations].map((item, index) => (
+                  <li key={`${index}-${item}`}>{item}</li>
+                ))}
+              </ul>
+            </details>
+            <p className="text-[10px] text-slate-500">
+              Analysis timestamp: {deepSafeVideoAssessment.analysisTimestamp}. This is a frame-level screen, not a validated video-level verdict.
+            </p>
+          </section>
+        )}
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-800 text-[10px] uppercase font-mono text-slate-400">
+                <th className="py-2 px-3">Frame</th>
+                <th className="py-2 px-3">Time</th>
+                <th className="py-2 px-3">NPR raw score / raw logit</th>
+                <th className="py-2 px-3">UniversalFakeDetect raw score / raw logit</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60">
+              {deepSafeVideoResults.map((result) => (
+                <React.Fragment key={result.frame.frameIndex}>
+                  <tr>
+                    <td className="py-2 px-3 font-mono">#{result.frame.frameIndex}</td>
+                    <td className="py-2 px-3 font-mono text-slate-300">{result.frame.formattedTime}</td>
+                    {DEEPSAFE_VIDEO_MODEL_SERIES.map((series) => {
+                      const model = result.analysis?.models[series.id];
+                      const score = getDeepSafeVideoScore(result, series.id);
+                      return (
+                        <td key={series.id} className={`py-2 px-3 font-mono ${series.textClass}`}>
+                          {score !== null ? (
+                            <span title={model?.score_meaning}>
+                              {formatDeepSafeScore(score)} · logit {model?.raw_logit?.toFixed(6) ?? 'not reported'}
+                              {model?.inference_time_seconds !== null && model?.inference_time_seconds !== undefined
+                                ? ` · ${model.inference_time_seconds.toFixed(2)}s`
+                                : ''}
+                            </span>
+                          ) : (
+                            <span>{model?.status || (result.error ? 'Unavailable' : 'Not reported')}</span>
+                          )}
+                          {model?.error && (
+                            <span className="block whitespace-normal font-sans text-[10px] text-rose-300">
+                              {model.error}
+                            </span>
+                          )}
+                          {result.error && (
+                            <span className="block whitespace-normal font-sans text-[10px] text-rose-300">
+                              {result.error}
+                            </span>
+                          )}
+                          {model?.raw_output !== null && model?.raw_output !== undefined && (
+                            <details className="mt-1 whitespace-normal font-sans text-[10px] text-slate-400">
+                              <summary className="cursor-pointer">Raw SDK output (threshold label ignored)</summary>
+                              <pre className="mt-1 max-w-xs overflow-auto rounded bg-slate-950 p-2 text-[9px]">
+                                {JSON.stringify(model.raw_output, null, 2)}
+                              </pre>
+                            </details>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                  {result.error && (
+                    <tr>
+                      <td colSpan={4} className="px-3 pb-2 text-[11px] text-rose-300">{result.error}</td>
+                    </tr>
+                  )}
+                </React.Fragment>
+              ))}
+              {deepSafeVideoResults.length === 0 && (
+                <tr>
+                  <td colSpan={4} className="py-3 px-3 text-center text-slate-500">
+                    Run the video frame scan, choose a sample count, then run DeepSafe to score cached frames.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
   };
 
   // Timeline click handler
@@ -551,7 +864,8 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
   };
 
   return (
-    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6 text-slate-200">
+    <RoyalPageFrame variant="lab">
+    <div className="royal-lab-layout p-4 sm:p-6 max-w-7xl mx-auto space-y-6 text-slate-200">
       {/* Header & Mode Switcher */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-5">
         <div>
@@ -638,7 +952,7 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
       )}
 
       {/* Bitstream Security Intake Panel (Module 6) */}
-      <div className="p-3.5 bg-slate-900/60 rounded-xl border border-slate-800 flex flex-wrap items-center justify-between gap-4 text-xs">
+      <div data-royal-tilt className="p-3.5 bg-slate-900/60 rounded-xl border border-slate-800 flex flex-wrap items-center justify-between gap-4 text-xs">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
           <div>
             <span className="text-slate-500">File: </span>
@@ -666,14 +980,22 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
           onClick={() => {
             if (labMode === 'image') void runImageForensicsSuite();
             else void runVideoForensicsScan();
-            if (sightengineConsent && activeItem) void runSightengineDeepfake(activeItem);
           }}
-          disabled={adaptersRunning || videoScanRunning || sightengineRunning}
+          disabled={adaptersRunning || videoScanRunning || deepSafeVideoRunning}
           className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium text-xs border border-slate-700 transition"
         >
-          {adaptersRunning || videoScanRunning ? 'Analyzing...' : 'Re-run Laboratory Suite'}
+          {videoScanRunning
+            ? 'Extracting video frames...'
+            : adaptersRunning || deepSafeVideoRunning
+              ? 'Analyzing...'
+              : 'Re-run Laboratory Suite'}
         </button>
       </div>
+      {videoScanError && labMode === 'video' && (
+        <p role="alert" className="rounded-lg border border-rose-900 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+          Video frame extraction failed: {videoScanError} Use “Re-run Laboratory Suite” to retry.
+        </p>
+      )}
 
       {/* ========================================================
           IMAGE FORENSICS VIEW (MODULE 1)
@@ -703,7 +1025,9 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
                 <div className="flex items-center gap-2">
                   <div className="inline-flex rounded-lg bg-slate-950 p-1 border border-slate-800 text-[11px]">
                     <button
+                      type="button"
                       onClick={() => setOverlayMode('side_by_side')}
+                      aria-pressed={overlayMode === 'side_by_side'}
                       className={`px-2 py-0.5 rounded font-medium ${
                         overlayMode === 'side_by_side' ? 'bg-cyan-500 text-slate-950 font-bold' : 'text-slate-400'
                       }`}
@@ -711,7 +1035,9 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
                       Side-by-Side
                     </button>
                     <button
+                      type="button"
                       onClick={() => setOverlayMode('overlay')}
+                      aria-pressed={overlayMode === 'overlay'}
                       className={`px-2 py-0.5 rounded font-medium ${
                         overlayMode === 'overlay' ? 'bg-cyan-500 text-slate-950 font-bold' : 'text-slate-400'
                       }`}
@@ -740,52 +1066,112 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
               </div>
 
               {/* Viewer Container */}
-              <div className="relative min-h-[380px] max-h-[500px] bg-slate-950 rounded-xl overflow-hidden flex items-center justify-center p-2 border border-slate-800/80">
+              <div className={`relative min-h-[380px] max-h-[500px] rounded-xl border border-slate-800/80 bg-slate-950 p-3 ${
+                overlayMode === 'side_by_side' ? 'overflow-auto' : 'flex items-center justify-center overflow-auto'
+              }`}>
                 {activeItem?.previewUrl ? (
-                  <div
-                    className="relative transition-transform duration-150"
-                    style={{ transform: `scale(${imageZoom})` }}
-                  >
-                    <img
-                      src={activeItem.previewUrl}
-                      alt="Forensic examination target"
-                      className="max-h-[460px] object-contain rounded"
+                  overlayMode === 'side_by_side' ? (
+                    <div className="grid w-full grid-cols-1 items-start gap-4 sm:grid-cols-2">
+                      <figure className="min-w-0 text-center">
+                        <figcaption className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                          Original image
+                        </figcaption>
+                        <LocalizationImage
+                          imageUrl={activeItem.previewUrl}
+                          alt="Original forensic examination target"
+                          regions={localizedRegions}
+                          overlayOpacity={overlayOpacity}
+                          showOverlay={false}
+                          maxHeight={320}
+                          zoom={imageZoom}
+                        />
+                      </figure>
+                      <figure className="min-w-0 text-center">
+                        <figcaption className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-cyan-300">
+                          ELA hotspot localization
+                        </figcaption>
+                        <LocalizationImage
+                          imageUrl={activeItem.previewUrl}
+                          alt="Forensic image with measured ELA hotspot regions"
+                          regions={localizedRegions}
+                          overlayOpacity={overlayOpacity}
+                          showOverlay
+                          maxHeight={320}
+                          zoom={imageZoom}
+                        />
+                      </figure>
+                    </div>
+                  ) : (
+                    <LocalizationImage
+                      imageUrl={activeItem.previewUrl}
+                      alt="Forensic image with measured ELA hotspot overlay"
+                      regions={localizedRegions}
+                      overlayOpacity={overlayOpacity}
+                      showOverlay
+                      maxHeight={460}
+                      zoom={imageZoom}
                     />
-
-                    {/* Model-Supported Suspicious Region Bounding Box (Module 1C) */}
-                    {selectedOverlayRegion && (
-                      <div
-                        className="absolute border-2 border-cyan-400 bg-cyan-400/15 rounded pointer-events-none animate-pulse"
-                        style={{
-                          left: `${selectedOverlayRegion.x - 12}%`,
-                          top: `${selectedOverlayRegion.y - 12}%`,
-                          width: '24%',
-                          height: '24%',
-                        }}
-                      >
-                        <div className="absolute -top-6 left-0 px-1.5 py-0.5 rounded bg-slate-950 border border-cyan-400 text-[10px] font-mono text-cyan-300 whitespace-nowrap shadow-lg">
-                          {selectedOverlayRegion.label}
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                  )
                 ) : (
                   <div className="text-xs text-slate-500">No image loaded.</div>
                 )}
               </div>
 
+              {localizedRegions.length > 0 && (
+                <label className="flex items-center gap-3 text-[10px] text-slate-400">
+                  <span>ELA overlay opacity</span>
+                  <input
+                    type="range"
+                    min="10"
+                    max="100"
+                    value={overlayOpacity}
+                    onChange={(event) => setOverlayOpacity(Number(event.target.value))}
+                    aria-label="ELA hotspot overlay opacity"
+                    className="flex-1 accent-cyan-400"
+                  />
+                  <span className="w-9 text-right font-mono">{overlayOpacity}%</span>
+                </label>
+              )}
+
+              {adaptersRunning && !elaLocalization && (
+                <p role="status" className="text-[11px] text-slate-400">
+                  Measuring JPEG recompression differences for localized ELA regions…
+                </p>
+              )}
+              {elaLocalization?.reliability === 'low' && (
+                <p role="status" className="text-[11px] text-amber-200">
+                  ELA localization is suppressed because reliability is low for this source.
+                  {elaLocalization.reliabilityReasons.length > 0 ? ` ${elaLocalization.reliabilityReasons[0]}` : ''}
+                </p>
+              )}
+              {elaLocalization && elaLocalization.reliability !== 'low' && localizedRegions.length === 0 && (
+                <p role="status" className="text-[11px] text-slate-400">
+                  {elaLocalization.verdict === 'global_recompression'
+                    ? 'ELA found a broad recompression pattern, not a localized region.'
+                    : 'No localized ELA hotspots exceeded the measurement threshold. This does not establish authenticity.'}
+                </p>
+              )}
+              {localizedRegions.length > 0 && (
+                <ul className="space-y-1 text-[10px] text-slate-400">
+                  {localizedRegions.map((region, index) => (
+                    <li key={region.id}>
+                      Region {index + 1}: {region.label} · {region.areaPct}% of image · peak ELA deviation z={region.peakZ}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
               {/* Disclaimer: Model Localization vs Attention Map */}
               <div className="text-[11px] text-slate-400 bg-slate-950/70 p-2.5 rounded-lg border border-slate-800/60 leading-relaxed">
                 <span className="font-bold text-slate-300">Technical Note (Module 1C): </span>
-                Localization overlays reflect measured spatial gradient discontinuities and ELA quantization variance.
-                Never present an attention map or localized residual as definitive proof of malicious forgery.
+                Boxes mark block-based ELA recompression hotspots when source reliability permits. Compression differences can arise from ordinary edits or sharing and are not proof of manipulation or deepfake generation.
               </div>
             </div>
 
             {/* Right: Multi-Model Consensus & Truth Reconstruction Engine */}
             <div className="lg:col-span-5 space-y-4">
               {/* Multi-Model Consensus Card (Module 4) */}
-              <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-3">
+              <div data-royal-tilt className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                     <Activity className="w-4 h-4 text-cyan-400" />
@@ -820,7 +1206,7 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
               </div>
 
               {/* Truth Reconstruction Engine (Module 3) */}
-              <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-3">
+              <div data-royal-tilt className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                     <Compass className="w-4 h-4 text-cyan-400" />
@@ -895,7 +1281,7 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
               </div>
 
               {/* C2PA Provenance Panel (Module 1E) */}
-              <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-2.5">
+              <div data-royal-tilt className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                     <ShieldCheck className="w-4 h-4 text-cyan-400" />
@@ -925,9 +1311,7 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
           </div>
 
           {/* Bottom Row: Multi-Model Detector Comparison Table (Module 1F & 4) */}
-          {renderSightenginePanel()}
-
-          <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-3">
+          <div data-royal-tilt className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
                 <Cpu className="w-4 h-4 text-cyan-400" />
@@ -990,63 +1374,7 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
       ======================================================== */}
       {labMode === 'video' && (
         <div className="space-y-6">
-          {/* Dual Verdict Banner (Module 2D) */}
-          <div className="space-y-4">
-            {renderSightenginePanel()}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* Facial Deepfake Verdict */}
-            <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-1.5">
-              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                Facial Manipulation & Deepfake Detector / Sightengine
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-lg font-black text-white">
-                  {sightengineRunning
-                    ? 'Analyzing video...'
-                    : sightengineError
-                      ? 'Analysis unavailable'
-                      : sightengineResult?.score === null
-                        ? 'No video-level score returned'
-                        : sightengineResult?.score !== undefined
-                          ? sightengineResult.score >= 0.5
-                            ? 'Deepfake indicators supported'
-                            : 'Lower face-deepfake confidence'
-                          : 'Run Sightengine analysis'}
-                </span>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                {sightengineResult?.score === null || sightengineResult?.score === undefined
-                  ? 'Sightengine face-manipulation confidence will appear here after analysis.'
-                  : `Sightengine ${sightengineResult.scoreSource === 'mean_frames' ? 'mean sampled-frame' : 'video-level'} deepfake confidence: ${(sightengineResult.score * 100).toFixed(1)}%. This score is not a definitive authenticity verdict.`}
-              </p>
-            </div>
-
-            {/* General AI-Generated Video Verdict */}
-            <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-1.5">
-              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                General AI-Generated Video Detector / Sightengine
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-lg font-black text-white">
-                  {sightengineRunning
-                    ? 'Analyzing video...'
-                    : sightengineError
-                      ? 'Analysis unavailable'
-                      : sightengineResult?.aiGeneratedScore === null || sightengineResult?.aiGeneratedScore === undefined
-                        ? 'No AI-generation score returned'
-                        : sightengineResult.aiGeneratedScore >= 0.5
-                          ? 'AI-generated indicators supported'
-                          : 'Lower AI-generation confidence'}
-                </span>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                {sightengineResult?.aiGeneratedScore === null || sightengineResult?.aiGeneratedScore === undefined
-                  ? 'Sightengine genai confidence will appear here when included in the video response.'
-                  : `Sightengine ${sightengineResult.aiGeneratedScoreSource === 'mean_frames' ? 'mean sampled-frame' : 'video-level'} AI-generated-video confidence: ${(sightengineResult.aiGeneratedScore * 100).toFixed(1)}%. This is separate from face manipulation.`}
-              </p>
-            </div>
-            </div>
-          </div>
+          {renderDeepSafeVideoPanel()}
 
           {/* Interactive Forensic Timeline & Video Player (Module 2E) */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1087,15 +1415,6 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
                   {videoScanResult?.perFrameResults.map((frame) => {
                     const pct = ((frame.timeSec / (videoScanResult.videoDurationSec || 1)) * 100);
                     const isSelected = selectedVideoFrame?.frameIndex === frame.frameIndex;
-                    const providerFrame = sightengineResult?.frames
-                      .filter((result): result is SightengineDeepfakeResult['frames'][number] & { positionSec: number } =>
-                        result.positionSec !== null
-                      )
-                      .sort((left, right) =>
-                        Math.abs(left.positionSec - frame.timeSec) -
-                        Math.abs(right.positionSec - frame.timeSec)
-                      )[0];
-                    const hasAnomaly = (providerFrame?.deepfakeScore || 0) >= 0.5;
 
                     return (
                       <button
@@ -1109,8 +1428,6 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
                           className={`w-3.5 h-3.5 rounded-full border-2 transition-all ${
                             isSelected
                               ? 'bg-cyan-400 border-white scale-125 shadow-[0_0_8px_#38bdf8]'
-                              : hasAnomaly
-                              ? 'bg-rose-500 border-rose-300'
                               : 'bg-slate-700 border-slate-500 hover:bg-cyan-500'
                           }`}
                         />
@@ -1127,7 +1444,7 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
             {/* Right: Selected Frame Inspection & Audio Sync */}
             <div className="lg:col-span-5 space-y-4">
               {/* Frame Inspector */}
-              <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-3">
+              <div data-royal-tilt className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
                     Inspecting Keyframe #{selectedVideoFrame?.frameIndex || 1}
@@ -1147,42 +1464,18 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="grid grid-cols-1 gap-2 text-xs">
                   <div className="p-2 bg-slate-950 rounded border border-slate-800">
                     <span className="text-[10px] text-slate-500">Per-Frame SHA-256</span>
                     <div className="font-mono text-cyan-300 text-[11px] truncate">
                       {selectedVideoFrame?.sha256 ? selectedVideoFrame.sha256.slice(0, 16) + '...' : 'N/A'}
                     </div>
                   </div>
-                  <div className="p-2 bg-slate-950 rounded border border-slate-800">
-                    <span className="text-[10px] text-slate-500">Sightengine Face-Deepfake Score</span>
-                    <div className="font-bold text-white text-xs">
-                      {selectedSightengineFrame?.deepfakeScore === null || !selectedSightengineFrame
-                        ? 'Not reported'
-                        : `${(selectedSightengineFrame.deepfakeScore * 100).toFixed(1)}%`}
-                    </div>
-                  </div>
                 </div>
-
-                <button
-                  disabled={selectedSightengineFrame?.deepfakeScore === null || !selectedSightengineFrame}
-                  onClick={() =>
-                    handleCommitTruthFinding(
-                      'synthetic_deepfake',
-                      `Sightengine Deepfake Score at ${selectedSightengineFrame?.positionSec?.toFixed(2)}s`,
-                      `Sightengine reported a face-deepfake confidence score of ${((selectedSightengineFrame?.deepfakeScore || 0) * 100).toFixed(1)}% for the sampled frame at ${selectedSightengineFrame?.positionSec?.toFixed(2)} seconds.`,
-                      (selectedSightengineFrame?.deepfakeScore || 0) >= 0.5 ? 'warning' : 'nominal'
-                    )
-                  }
-                  className="w-full flex items-center justify-center gap-1.5 py-2 px-3 bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-bold text-xs rounded-lg transition"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Record Sightengine Frame Finding
-                </button>
               </div>
 
               {/* Audio-Video Synchronization Panel (Module 2F) */}
-              <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-2.5">
+              <div data-royal-tilt className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                     <Volume2 className="w-4 h-4 text-cyan-400" />
@@ -1218,66 +1511,9 @@ export const DeepfakeDetectorView: React.FC<DeepfakeDetectorViewProps> = ({
             </div>
           </div>
 
-          {/* Frame-by-Frame Sightengine Results */}
-          <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                <Layers className="w-4 h-4 text-cyan-400" />
-                Frame-by-Frame Forensic Audit Table
-              </h3>
-              <span className="text-xs text-slate-500 font-mono">
-                {sightengineResult?.frames.length || 0} Sightengine Frames Returned
-              </span>
-            </div>
-
-            <p className="text-xs text-slate-400">
-              Frame scores are reported by Sightengine at its sampled timestamps. Local frame hashes remain available in the keyframe inspector and are not provider scores.
-            </p>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-800 text-[10px] uppercase font-mono text-slate-400">
-                    <th className="py-2.5 px-3">Frame #</th>
-                    <th className="py-2.5 px-3">Timestamp</th>
-                    <th className="py-2.5 px-3">Sightengine Face-Deepfake Score</th>
-                    <th className="py-2.5 px-3">Sightengine AI-Generated Score</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {sightengineResult?.frames.map((frame, index) => {
-                    const timestamp = frame.positionSec;
-                    return (
-                      <tr
-                        key={`${frame.positionSec ?? 'frame'}-${index}`}
-                        className="hover:bg-slate-850/50"
-                      >
-                        <td className="py-2.5 px-3 font-mono font-bold">#{index + 1}</td>
-                        <td className="py-2.5 px-3 font-mono text-slate-300">
-                          {timestamp === null ? 'Not reported' : `${timestamp.toFixed(2)}s`}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-cyan-300">
-                          {frame.deepfakeScore === null ? 'Not reported' : `${(frame.deepfakeScore * 100).toFixed(1)}%`}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-violet-300">
-                          {frame.aiGeneratedScore === null ? 'Not reported' : `${(frame.aiGeneratedScore * 100).toFixed(1)}%`}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {!sightengineResult?.frames.length && (
-                    <tr>
-                      <td colSpan={4} className="py-4 px-3 text-center text-slate-500">
-                        No frame-level results returned yet. Run Sightengine analysis for a video shorter than 60 seconds.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
         </div>
       )}
     </div>
+    </RoyalPageFrame>
   );
 };

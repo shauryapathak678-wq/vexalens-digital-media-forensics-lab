@@ -39,7 +39,7 @@ services:
       DEEPSAFE_IMAGE_SERVICE_TOKEN: ${DEEPSAFE_IMAGE_SERVICE_TOKEN:?Set DEEPSAFE_IMAGE_SERVICE_TOKEN in this directory's .env}
       DEEPSAFE_NPR_PREDICT_URL: http://npr-deepfake:5001/predict
       DEEPSAFE_UFD_PREDICT_URL: http://universal-fake-detect:5004/predict
-      DEEPSAFE_MODEL_TIMEOUT_SECONDS: "25"
+      DEEPSAFE_MODEL_TIMEOUT_SECONDS: "90"
     ports:
       - "127.0.0.1:${DEEPSAFE_IMAGE_SERVICE_PORT:-8010}:8010"
     depends_on:

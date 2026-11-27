@@ -1,5 +1,6 @@
 import asyncio
 import io
+import math
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ def completed_result(model_id: str, classification: str) -> dict:
         model_id,
         {
             "probability": score,
+            "raw_logit": math.log(score / (1 - score)),
             "prediction": int(classification == "fake"),
             "class": classification,
             "inference_time": 0.1,
@@ -55,16 +57,53 @@ class DeepSafeImageServiceTests(unittest.TestCase):
                 main.decode_and_inspect_image(self.make_image(), "image/png")
         self.assertEqual(oversized.exception.status_code, 413)
 
-    def test_rejects_scores_that_do_not_match_a_binary_classification(self) -> None:
+    def test_keeps_uncalibrated_score_and_logit_without_threshold_classification(self) -> None:
         result = main.normalize_model_result(
             MODEL_IDS[0],
-            {"probability": 0.91, "prediction": 0, "class": "real"},
+            {
+                "probability": 0.91,
+                "raw_logit": math.log(0.91 / 0.09),
+                "prediction": 0,
+                "class": "real",
+            },
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["score"], 0.91)
+        self.assertAlmostEqual(result["raw_logit"], math.log(0.91 / 0.09))
+        self.assertIsNone(result["classification"])
+        self.assertIsNone(result["threshold"])
+
+    def test_rejects_a_score_that_does_not_match_its_reported_logit(self) -> None:
+        result = main.normalize_model_result(
+            MODEL_IDS[0],
+            {"probability": 0.91, "raw_logit": -2.0},
         )
         self.assertEqual(result["status"], "failed")
         self.assertIsNone(result["score"])
-        self.assertIn("inconsistent", result["error"])
+        self.assertIn("did not match", result["error"])
 
-    def test_ensemble_requires_agreement_and_both_models(self) -> None:
+    def test_zero_score_is_preserved_as_model_output_not_a_fallback(self) -> None:
+        result = main.normalize_model_result(
+            MODEL_IDS[0],
+            {"probability": 0.0, "raw_logit": -1000.0},
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["score"], 0.0)
+        self.assertEqual(result["raw_logit"], -1000.0)
+        self.assertIsNone(result["classification"])
+
+    def test_small_sigmoid_score_is_not_rounded_to_zero(self) -> None:
+        logit = -20.0
+        score = 1.0 / (1.0 + math.exp(-logit))
+        result = main.normalize_model_result(
+            MODEL_IDS[0],
+            {"probability": score, "raw_logit": logit},
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertGreater(result["score"], 0.0)
+        self.assertAlmostEqual(result["score"], 2.0611536181902037e-9)
+
+    def test_ensemble_never_turns_unvalidated_scores_into_a_verdict(self) -> None:
         fake_results = {model_id: completed_result(model_id, "fake") for model_id in MODEL_IDS}
         real_results = {model_id: completed_result(model_id, "real") for model_id in MODEL_IDS}
         disagreement = {
@@ -84,11 +123,13 @@ class DeepSafeImageServiceTests(unittest.TestCase):
             for model_id in MODEL_IDS
         }
 
-        self.assertEqual(main.build_ensemble(fake_results)["assessment"], "possible_ai_generated")
-        self.assertEqual(main.build_ensemble(real_results)["assessment"], "non_flagged_consistent")
+        self.assertEqual(main.build_ensemble(fake_results)["assessment"], "inconclusive")
+        self.assertEqual(main.build_ensemble(real_results)["assessment"], "inconclusive")
         self.assertEqual(main.build_ensemble(disagreement)["assessment"], "inconclusive")
         self.assertEqual(main.build_ensemble(partial)["assessment"], "inconclusive")
         self.assertEqual(main.build_ensemble(failed)["assessment"], "analysis_failed")
+        self.assertIsNone(main.build_ensemble(fake_results)["fake_votes"])
+        self.assertIsNone(main.build_ensemble(fake_results)["total_votes"])
         self.assertIsNone(main.build_ensemble(fake_results)["score"])
 
     def test_model_requests_start_concurrently(self) -> None:
@@ -115,7 +156,8 @@ class DeepSafeImageServiceTests(unittest.TestCase):
 
         result = asyncio.run(run_analysis())
         self.assertEqual(result["processing_status"], "completed")
-        self.assertEqual(result["ensemble"]["total_votes"], 2)
+        self.assertEqual(result["ensemble"]["assessment"], "inconclusive")
+        self.assertIsNone(result["ensemble"]["total_votes"])
 
     def test_timed_out_model_is_unavailable_not_a_negative_vote(self) -> None:
         async def run_timeout() -> dict:

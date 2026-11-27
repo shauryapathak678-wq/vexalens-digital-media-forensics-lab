@@ -11,6 +11,9 @@ import {
   DeepSafeModelResult,
   DeepSafeHealth,
   fetchDeepSafeHealth,
+  formatDeepSafeScore,
+  findReusableDeepSafeAnalysis,
+  DEEPSAFE_MODEL_VERSION,
 } from '@/lib/forensics/deepsafeImageDetector';
 import { downloadDeepSafeImageReport } from '@/lib/forensics/deepsafeImageReport';
 import {
@@ -22,15 +25,465 @@ import {
   CheckCircle2,
   Clock3,
   Download,
+  ExternalLink,
   FileImage,
   FileText,
+  Fingerprint,
   LoaderCircle,
   RefreshCw,
+  ScanFace,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   UploadCloud,
   XCircle,
 } from 'lucide-react';
+
+// ---------------------------------------------------------------------------
+// Local Face Deepfake Detector — types
+// ---------------------------------------------------------------------------
+interface LocalFaceFaceBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface LocalFaceResult {
+  assessment: 'no_strong_signal' | 'possible_deepfake' | 'no_face_detected';
+  label: string;
+  fake_score: number | null;
+  face: LocalFaceFaceBox | null;
+  model_id: string;
+  model_url: string;
+  limitations: string[];
+}
+
+// ---------------------------------------------------------------------------
+// LocalFaceDeepfakePanel sub-component
+// ---------------------------------------------------------------------------
+function LocalFaceDeepfakePanel({ selectedImage }: { selectedImage: EvidenceItem | null | undefined }) {
+  const [result, setResult] = useState<LocalFaceResult | null>(null);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Clear result whenever the selected image changes
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+  }, [selectedImage?.id]);
+
+  const runLocalFaceScan = useCallback(async () => {
+    if (!selectedImage) return;
+    setRunning(true);
+    setError(null);
+    setResult(null);
+
+    try {
+      // Fetch the image bytes from the signed Supabase URL in the browser
+      const imgResponse = await fetch(selectedImage.previewUrl);
+      if (!imgResponse.ok) {
+        throw new Error(`Could not fetch evidence image (HTTP ${imgResponse.status}).`);
+      }
+      const blob = await imgResponse.blob();
+
+      // POST raw bytes to the Express proxy, which forwards to the Python backend
+      const contentType = blob.type || 'image/jpeg';
+      const apiResponse = await fetch('/api/forensics/contrastive-deepfake', {
+        method: 'POST',
+        headers: { 'Content-Type': contentType },
+        body: blob,
+      });
+
+      let payload: unknown;
+      try {
+        payload = await apiResponse.json();
+      } catch {
+        throw new Error('The local deepfake service returned an unreadable response.');
+      }
+
+      if (!apiResponse.ok) {
+        const detail =
+          payload &&
+          typeof payload === 'object' &&
+          'error' in payload &&
+          typeof (payload as { error?: unknown }).error === 'string'
+            ? (payload as { error: string }).error
+            : `Local deepfake service failed (HTTP ${apiResponse.status}).`;
+        throw new Error(detail);
+      }
+
+      setResult(payload as LocalFaceResult);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Local face scan failed.');
+    } finally {
+      setRunning(false);
+    }
+  }, [selectedImage]);
+
+  const assessmentStyle = (assessment: LocalFaceResult['assessment']): string => {
+    if (assessment === 'possible_deepfake') return 'text-rose-300';
+    if (assessment === 'no_face_detected') return 'text-amber-300';
+    return 'text-emerald-300';
+  };
+
+  const scoreColor = (score: number): string => {
+    if (score >= 0.7) return 'text-rose-300';
+    if (score >= 0.4) return 'text-amber-300';
+    return 'text-emerald-300';
+  };
+
+  return (
+    <div className="rounded-xl border border-violet-900/50 bg-slate-950/60 p-5 space-y-4">
+      {/* Header */}
+      <div>
+        <div className="flex items-center gap-2">
+          <ScanFace className="h-4 w-4 text-violet-400 shrink-0" />
+          <h3 className="text-sm font-bold text-white">Local Face Deepfake Detector</h3>
+        </div>
+        <p className="mt-1.5 text-[11px] leading-5 text-slate-400">
+          Runs the Hugging Face EfficientNet-B4 face-forgery model on the local VexaLens backend.
+          The first face scan downloads its approximately 141&thinsp;MB checkpoint. The image is not
+          sent to an inference provider.
+        </p>
+      </div>
+
+      {/* Run button */}
+      <button
+        type="button"
+        onClick={() => void runLocalFaceScan()}
+        disabled={running || !selectedImage}
+        className="inline-flex items-center gap-2 rounded-lg bg-violet-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {running ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <ScanFace className="h-3.5 w-3.5" />}
+        {running ? 'Analyzing…' : 'Run local face scan'}
+      </button>
+
+      {/* Limitations disclaimer (always visible) */}
+      <p className="text-[10px] leading-5 text-slate-500">
+        This research model is for manipulated face images, not general AI-generated images. It
+        analyzes the largest face detected in the image; no face means no verdict. Its score is
+        uncalibrated and cannot prove that an image is real or fake. This scan uses the RetinaFace
+        face detector described by the model card; its score can still miss face swaps.
+      </p>
+
+      {/* Error */}
+      {error && (
+        <div className="rounded-lg border border-rose-500/30 bg-rose-950/20 p-3 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
+
+      {/* Result panel */}
+      {result && (
+        <div className="rounded-xl border border-slate-700 bg-slate-900/60 p-4 space-y-3">
+          <p className="text-[9px] font-bold uppercase tracking-widest text-slate-500">Simple result</p>
+
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <p className={`text-lg font-black ${assessmentStyle(result.assessment)}`}>
+                {result.label}
+              </p>
+              {result.face && (
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Largest detected face: x={result.face.x}, y={result.face.y},{' '}
+                  {result.face.width}&thinsp;×&thinsp;{result.face.height}&thinsp;px.
+                </p>
+              )}
+            </div>
+            {result.fake_score !== null && (
+              <div className="text-right shrink-0">
+                <p className="text-[9px] text-slate-500">Uncalibrated model fake score</p>
+                <p className={`mt-0.5 text-2xl font-black tabular-nums ${scoreColor(result.fake_score)}`}>
+                  {(result.fake_score * 100).toFixed(1)}%
+                </p>
+              </div>
+            )}
+          </div>
+
+          {result.limitations.length > 0 && (
+            <ul className="space-y-1.5 text-[11px] leading-5 text-slate-400">
+              {result.limitations.map((limitation, idx) => (
+                <li key={idx} className="flex gap-2">
+                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-violet-400" />
+                  {limitation}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <a
+            href={result.model_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-[11px] text-violet-400 hover:text-violet-300 hover:underline"
+          >
+            Hugging Face model card
+            <ExternalLink className="h-3 w-3" />
+          </a>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// AI Image Attribution & Provenance Detector — types & component
+// ---------------------------------------------------------------------------
+interface AttributionEvidenceItem {
+  check: string;
+  field: string;
+  value: string;
+  tool: string | null;
+  level: string | null;
+}
+
+interface AttributionResult {
+  file_name: string;
+  verdict: 'Confirmed' | 'Likely' | 'Weak hint' | 'Not detected';
+  tools: string[];
+  evidence_list: AttributionEvidenceItem[];
+  checks_skipped: Array<{ check: string; reason: string }>;
+  disclaimer?: string;
+  check_details: {
+    check_a_metadata: {
+      found: boolean;
+      tools: string[];
+      evidence: AttributionEvidenceItem[];
+    };
+    check_b_c2pa: {
+      manifest_found: boolean;
+      signer: string | null;
+      claim_generator: string | null;
+      actions: Array<{ action: string; softwareAgent: string; digitalSourceType: string }>;
+      evidence: AttributionEvidenceItem[];
+      skipped: boolean;
+      skip_reason: string | null;
+    };
+    check_c_invisible_watermark: {
+      found: boolean;
+      decoded_payload: string | null;
+      evidence: AttributionEvidenceItem[];
+      synthid_note: string;
+      skipped: boolean;
+      skip_reason: string | null;
+    };
+    check_d_filename: {
+      found: boolean;
+      tools: string[];
+      evidence: AttributionEvidenceItem[];
+    };
+  };
+}
+
+function AIAttributionPanel({ selectedImage }: { selectedImage: EvidenceItem | null | undefined }) {
+  const [result, setResult] = useState<AttributionResult | null>(null);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+  }, [selectedImage?.id]);
+
+  const runAttributionScan = useCallback(async () => {
+    if (!selectedImage) return;
+    setRunning(true);
+    setError(null);
+    setResult(null);
+
+    try {
+      const imgResponse = await fetch(selectedImage.previewUrl);
+      if (!imgResponse.ok) {
+        throw new Error(`Could not fetch evidence image (HTTP ${imgResponse.status}).`);
+      }
+      const blob = await imgResponse.blob();
+
+      const contentType = blob.type || 'image/jpeg';
+      const apiResponse = await fetch('/api/forensics/ai-attribution', {
+        method: 'POST',
+        headers: { 'Content-Type': contentType },
+        body: blob,
+        signal: AbortSignal.timeout(40_000),
+      });
+
+      let payload: unknown;
+      try {
+        payload = await apiResponse.json();
+      } catch {
+        throw new Error('The attribution service returned an unreadable response.');
+      }
+
+      if (!apiResponse.ok) {
+        const detail =
+          payload &&
+          typeof payload === 'object' &&
+          'error' in payload &&
+          typeof (payload as { error?: unknown }).error === 'string'
+            ? (payload as { error: string }).error
+            : `Attribution service failed (HTTP ${apiResponse.status}).`;
+        throw new Error(detail);
+      }
+
+      setResult(payload as AttributionResult);
+    } catch (err) {
+      if (err instanceof Error && (err.name === 'TimeoutError' || err.message.toLowerCase().includes('time limit') || err.message.toLowerCase().includes('timed out'))) {
+        setError('Attribution analysis timed out (capped strictly at under 40 seconds).');
+      } else {
+        setError(err instanceof Error ? err.message : 'AI attribution scan failed.');
+      }
+    } finally {
+      setRunning(false);
+    }
+  }, [selectedImage]);
+
+  const verdictBadgeStyle = (verdict: AttributionResult['verdict']) => {
+    switch (verdict) {
+      case 'Confirmed':
+        return 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300';
+      case 'Likely':
+        return 'border-amber-500/50 bg-amber-500/10 text-amber-300';
+      case 'Weak hint':
+        return 'border-sky-500/50 bg-sky-500/10 text-sky-300';
+      case 'Not detected':
+      default:
+        return 'border-slate-600 bg-slate-800 text-slate-300';
+    }
+  };
+
+  return (
+    <div className="rounded-xl border border-sky-900/50 bg-slate-950/60 p-5 space-y-4">
+      {/* Header */}
+      <div>
+        <div className="flex items-center gap-2">
+          <Fingerprint className="h-4 w-4 text-sky-400 shrink-0" />
+          <h3 className="text-sm font-bold text-white">AI Image Attribution &amp; Provenance Inspector</h3>
+        </div>
+        <p className="mt-1.5 text-[11px] leading-5 text-slate-400">
+          Runs 4-stage local offline forensic checks (Metadata, C2PA Content Credentials, Invisible Watermark, and Context)
+          for OpenAI, Google Gemini, Midjourney, Stable Diffusion, ComfyUI, and Adobe Firefly / Photoshop.
+        </p>
+      </div>
+
+      {/* Run button */}
+      <button
+        type="button"
+        onClick={() => void runAttributionScan()}
+        disabled={running || !selectedImage}
+        className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {running ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+        {running ? 'Analyzing image provenance…' : 'Run AI attribution scan'}
+      </button>
+
+      {/* Error */}
+      {error && (
+        <div className="rounded-lg border border-rose-500/30 bg-rose-950/20 p-3 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
+
+      {/* Results */}
+      {result && (
+        <div className="rounded-xl border border-slate-700 bg-slate-900/60 p-4 space-y-4">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <p className="text-[9px] font-bold uppercase tracking-widest text-slate-500">Attribution Verdict</p>
+              <div className="mt-1 flex items-center gap-2">
+                <span className={`inline-block rounded-md border px-2.5 py-1 text-xs font-black uppercase ${verdictBadgeStyle(result.verdict)}`}>
+                  {result.verdict}
+                </span>
+                {result.tools.length > 0 && (
+                  <span className="text-sm font-bold text-white">
+                    {result.tools.join(', ')}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {result.verdict === 'Not detected' && result.disclaimer && (
+            <div className="rounded-lg border border-slate-700/60 bg-slate-950/80 p-3 text-xs leading-5 text-slate-300">
+              {result.disclaimer}
+            </div>
+          )}
+
+          {/* Breakdown of the 4 checks */}
+          <div className="grid gap-2.5 pt-1 text-xs sm:grid-cols-2">
+            {/* Check A */}
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+              <p className="font-semibold text-slate-300">Check A: Metadata &amp; Raw Bytes</p>
+              <p className="mt-1 text-[11px] text-slate-400">
+                {result.check_details.check_a_metadata.found ? (
+                  <span className="text-emerald-300 font-semibold">Evidence detected</span>
+                ) : (
+                  <span className="text-slate-500">Nothing found</span>
+                )}
+              </p>
+              {result.check_details.check_a_metadata.evidence.length > 0 && (
+                <div className="mt-2 space-y-1">
+                  {result.check_details.check_a_metadata.evidence.map((ev, i) => (
+                    <div key={i} className="text-[10px] text-slate-400">
+                      <span className="text-sky-300">{ev.field}:</span> {ev.value}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Check B */}
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+              <p className="font-semibold text-slate-300">Check B: C2PA Content Credentials</p>
+              <p className="mt-1 text-[11px]">
+                {result.check_details.check_b_c2pa.manifest_found ? (
+                  <span className="text-emerald-300 font-semibold">
+                    C2PA Manifest present ({result.check_details.check_b_c2pa.signer || 'Signed'})
+                  </span>
+                ) : (
+                  <span className="text-slate-500">No C2PA manifest found</span>
+                )}
+              </p>
+              {result.check_details.check_b_c2pa.claim_generator && (
+                <p className="mt-1 text-[10px] text-slate-400">
+                  Generator: {result.check_details.check_b_c2pa.claim_generator}
+                </p>
+              )}
+            </div>
+
+            {/* Check C */}
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+              <p className="font-semibold text-slate-300">Check C: Invisible Watermark</p>
+              <p className="mt-1 text-[11px]">
+                {result.check_details.check_c_invisible_watermark.found ? (
+                  <span className="text-emerald-300 font-semibold">Stable Diffusion dwtDct payload found</span>
+                ) : (
+                  <span className="text-slate-500">Not found</span>
+                )}
+              </p>
+              <p className="mt-1 text-[9px] leading-4 text-slate-500">
+                {result.check_details.check_c_invisible_watermark.synthid_note}
+              </p>
+            </div>
+
+            {/* Check D */}
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+              <p className="font-semibold text-slate-300">Check D: Filename Hints</p>
+              <p className="mt-1 text-[11px]">
+                {result.check_details.check_d_filename.found ? (
+                  <span className="text-sky-300 font-semibold">
+                    Hint matched ({result.check_details.check_d_filename.tools.join(', ')})
+                  </span>
+                ) : (
+                  <span className="text-slate-500">No AI naming pattern</span>
+                )}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 type AddEvidence = (
   item: Omit<EvidenceItem, 'id' | 'createdAt'>,
@@ -58,6 +511,13 @@ const assessmentLabels: Record<DeepSafeImageAnalysis['ensemble']['assessment'], 
   inconclusive: 'Inconclusive',
   analysis_failed: 'Analysis failed',
 };
+
+function getAssessmentLabel(analysis: DeepSafeImageAnalysis): string {
+  if (analysis.analysis_version === '1.1.0' && analysis.ensemble.assessment === 'inconclusive') {
+    return 'Scores only — no validated aggregate verdict';
+  }
+  return assessmentLabels[analysis.ensemble.assessment];
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} bytes`;
@@ -115,7 +575,7 @@ function ModelResultCard({
         <div>
           <h3 className="text-sm font-bold text-white">{modelName}</h3>
           <p className="mt-1 text-[11px] text-slate-500">
-            Model manifest {result?.model_version || '1.0.0'}
+            Model manifest {result?.model_version || DEEPSAFE_MODEL_VERSION}
           </p>
         </div>
         <span className={`rounded-full border px-2 py-1 text-[10px] font-bold uppercase ${statusStyle(status)}`}>
@@ -131,22 +591,22 @@ function ModelResultCard({
         <>
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-lg bg-slate-900 p-3">
-              <p className="text-[10px] uppercase tracking-wide text-slate-500">Raw fake-class score</p>
+              <p className="text-[10px] uppercase tracking-wide text-slate-500">Uncalibrated fake-class score</p>
               <p className="mt-1 font-mono text-lg font-bold text-white">
-                {result.score === null ? '—' : `${(result.score * 100).toFixed(2)}%`}
+                {result.score === null ? '—' : formatDeepSafeScore(result.score)}
               </p>
             </div>
             <div className="rounded-lg bg-slate-900 p-3">
-              <p className="text-[10px] uppercase tracking-wide text-slate-500">Classification</p>
-              <p className={`mt-1 text-lg font-bold ${result.classification === 'fake' ? 'text-rose-300' : 'text-emerald-300'}`}>
-                {result.classification || 'Not reported'}
+              <p className="text-[10px] uppercase tracking-wide text-slate-500">Raw model logit</p>
+              <p className="mt-1 font-mono text-lg font-bold text-white">
+                {result.raw_logit?.toFixed(6) ?? 'Not reported'}
               </p>
             </div>
           </div>
           <p className="text-[11px] leading-5 text-slate-400">{result.score_meaning}</p>
           {result.inference_time_seconds !== null && (
             <p className="text-[10px] text-slate-500">
-              Model runtime: {result.inference_time_seconds.toFixed(2)} s · threshold: {result.threshold}
+              Model runtime: {result.inference_time_seconds.toFixed(2)} s
             </p>
           )}
         </>
@@ -315,8 +775,23 @@ export const AIImageDeepfakeLab: React.FC<AIImageDeepfakeLabProps> = ({
     }
   };
 
+  const reusableAnalysis = selectedImage?.sha256Hash
+    ? findReusableDeepSafeAnalysis(
+      [ ...(analysis ? [analysis] : []), ...history ],
+      selectedImage.investigationId,
+      selectedImage.id,
+      selectedImage.sha256Hash,
+    )
+    : null;
+
   const runAnalysis = async () => {
     if (!selectedImage) return;
+    if (reusableAnalysis) {
+      setAnalysis(reusableAnalysis);
+      setSaveError(null);
+      return;
+    }
+
     setAnalysisRunning(true);
     setSaveError(null);
     const savedDimensions = selectedImage.metadata.dimensions;
@@ -543,8 +1018,15 @@ export const AIImageDeepfakeLab: React.FC<AIImageDeepfakeLabProps> = ({
                 ? 'Analyzing preserved evidence…'
                 : modelsStartingUp
                   ? 'Models warming up…'
-                  : 'Start DeepSafe Analysis'}
+                  : reusableAnalysis
+                    ? 'Use Saved Analysis'
+                    : 'Start DeepSafe Analysis'}
             </button>
+            {reusableAnalysis && (
+              <p role="status" className="text-[10px] leading-4 text-slate-400">
+                Reusing the completed result for this evidence SHA-256 and model version; no new evidence download or inference request is needed.
+              </p>
+            )}
             {saveError && <p role="alert" className="text-[11px] leading-5 text-rose-300">{saveError}</p>}
           </div>
 
@@ -586,11 +1068,12 @@ export const AIImageDeepfakeLab: React.FC<AIImageDeepfakeLabProps> = ({
                       ? <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
                       : <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-300" />}
                   <div className="min-w-0 flex-1">
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Ensemble assessment</p>
-                    <h3 className="mt-1 text-lg font-black text-white">{assessmentLabels[analysis.ensemble.assessment]}</h3>
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Assessment status</p>
+                    <h3 className="mt-1 text-lg font-black text-white">{getAssessmentLabel(analysis)}</h3>
                     <p className="mt-2 text-xs leading-5 text-slate-200">
-                      {analysis.ensemble.fake_votes} fake-class vote(s) from {analysis.ensemble.total_votes} usable model output(s).
-                      {' '}This vote count is not a confidence score.
+                      {analysis.analysis_version === '1.1.0'
+                        ? 'The models are reported independently. No thresholded classification or combined verdict is provided because a threshold has not been validated for this use.'
+                        : 'This is a legacy result produced by the earlier thresholded voting workflow. Treat it as historical and not as a validated forensic verdict.'}
                     </p>
                     <p className="mt-2 text-[11px] leading-5 text-slate-400">{analysis.ensemble.method}</p>
                     <ul className="mt-3 space-y-2 text-xs leading-5 text-slate-200">
@@ -648,7 +1131,7 @@ export const AIImageDeepfakeLab: React.FC<AIImageDeepfakeLabProps> = ({
                   analysis?.analyzed_at === item.analyzed_at ? 'border-cyan-500/50 bg-cyan-500/5' : 'border-slate-800 bg-slate-950/50 hover:border-slate-600'
                 }`}
               >
-                <span className="text-xs font-semibold text-slate-200">{assessmentLabels[item.ensemble.assessment]}</span>
+                <span className="text-xs font-semibold text-slate-200">{getAssessmentLabel(item)}</span>
                 <span className="text-[10px] text-slate-400">{item.processing_status}</span>
                 <span className="text-[10px] text-slate-500">{new Date(item.analyzed_at).toLocaleString()}</span>
               </button>
@@ -657,14 +1140,20 @@ export const AIImageDeepfakeLab: React.FC<AIImageDeepfakeLabProps> = ({
         )}
       </div>
 
+      <LocalFaceDeepfakePanel selectedImage={selectedImage ?? null} />
+
+      <AIAttributionPanel selectedImage={selectedImage ?? null} />
+
       <details className="rounded-xl border border-slate-800 bg-slate-900/30 p-4">
         <summary className="flex cursor-pointer list-none items-center gap-2 text-xs font-bold uppercase tracking-wide text-slate-300">
           <FileText className="h-4 w-4 text-cyan-300" /> Technical details and limitations
         </summary>
         <ul className="mt-3 space-y-2 text-[11px] leading-5 text-slate-400">
           <li>DeepSafe source revision: 2285e8aaa30b2df0508d570172643d1cae40703f. Model manifest versions are reported separately for each detector.</li>
-          <li>Both models return sigmoid outputs and use a 0.5 classification threshold. Their scores are not calibrated probabilities.</li>
-          <li>Fusion uses DeepSafe hard voting on classifications. Raw scores are never averaged; a disagreement or incomplete run is inconclusive.</li>
+          <li>Both models return a sigmoid-transformed fake-class logit and its raw logit. Higher fake-class scores indicate a stronger model output for the fake label; these values are not calibrated probabilities.</li>
+          <li>No 0.5 decision threshold, hard voting, score averaging, or combined verdict is applied. Model outputs remain independent.</li>
+          <li>NPR uses the upstream 256 × 256 test resize and ImageNet normalization. UniversalFakeDetect uses its upstream 224 center crop and CLIP normalization.</li>
+          <li>The raw serving response may contain a default-threshold class field; VexaLens preserves it for audit but does not use it as a classification.</li>
           <li>JPEG/JPG and PNG only. Images are limited to 25 MB and 30 megapixels. The original remains in VexaLens private evidence storage.</li>
           <li>This screening does not localize manipulated regions and cannot establish that an image is genuine or fake.</li>
           <li>Failed model calls are recorded separately and are never converted into a non-flagged prediction.</li>

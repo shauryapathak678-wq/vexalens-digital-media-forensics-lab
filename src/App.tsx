@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import {
   Investigation,
   EvidenceItem,
+  EvidenceMetadata,
   AnalysisFinding,
   ProvenanceEvent,
   ActivityLog,
@@ -23,6 +24,7 @@ import {
   deleteInvestigation,
   getEvidenceItems,
   addEvidenceItem,
+  updateEvidenceItem,
   updateEvidenceThumbnail,
   deleteEvidenceItem,
   getFindings,
@@ -49,6 +51,7 @@ import {
   syncFetchProvenanceEvents,
   syncFetchActivityLogs,
   syncAddEvidenceItem,
+  syncUpdateEvidenceMetadata,
   syncUpdateEvidenceThumbnail,
   syncEnsureInvestigation,
   syncUpdateInvestigation,
@@ -64,38 +67,69 @@ import { AuthModal } from '@/components/auth/AuthModal';
 import { CommandPalette } from '@/components/common/CommandPalette';
 
 // Views
-import { LandingView } from '@/views/LandingView';
-import { MainPortalView, PortalSection } from '@/views/MainPortalView';
-import { AdminView } from '@/views/AdminView';
-import { EvidenceRoomView } from '@/views/EvidenceRoomView';
-import { InvestigationsView } from '@/views/InvestigationsView';
-import { EvidenceUploadView } from '@/views/EvidenceUploadView';
-import { BatchInvestigationView } from '@/views/BatchInvestigationView';
-import { CaseRelationshipView } from '@/views/CaseRelationshipView';
-import { ImageForensicsView } from '@/views/ImageForensicsView';
-import { VideoForensicsView } from '@/views/VideoForensicsView';
-import { LipSyncInvestigatorView } from '@/views/LipSyncInvestigatorView';
-import { AudioForensicsView } from '@/views/AudioForensicsView';
-import { DeepfakeDetectorView } from '@/views/DeepfakeDetectorView';
-import { MediaComparisonView } from '@/views/MediaComparisonView';
-import { ProvenanceTimelineView } from '@/views/ProvenanceTimelineView';
-import { CertificatesView } from '@/views/CertificatesView';
-import { FindingsView } from '@/views/FindingsView';
-import { ReportsView } from '@/views/ReportsView';
-import { HistoryRoomView } from '@/views/HistoryRoomView';
-import { PrivacySharingView } from '@/views/PrivacySharingView';
-import { SettingsView } from '@/views/SettingsView';
-import { ForensicServicesView } from '@/views/ForensicServicesView';
-import { AIOriginAssessmentView } from '@/views/AIOriginAssessmentView';
-import { SignatureCompareView } from '@/views/SignatureCompareView';
-import { PhotoToVideoMatchView } from '@/views/PhotoToVideoMatchView';
-import { BackendProcessingView } from '@/views/BackendProcessingView';
-import { AIModelStatusView } from '@/views/AIModelStatusView';
-import { MediaOriginIntelligenceView } from '@/views/MediaOriginIntelligenceView';
-import { InformationView } from '@/views/InformationView';
-import { DocumentForensicsView } from '@/views/DocumentForensicsView';
-import { ScreenshotDetectorView } from '@/views/ScreenshotDetectorView';
-import { EmailVerifierView } from '@/views/EmailVerifierView';
+import type { PortalSection } from '@/views/MainPortalView';
+
+const LandingView = lazy(() => import('@/views/LandingView').then((module) => ({ default: module.LandingView })));
+const MainPortalView = lazy(() => import('@/views/MainPortalView').then((module) => ({ default: module.MainPortalView })));
+const AdminView = lazy(() => import('@/views/AdminView').then((module) => ({ default: module.AdminView })));
+const EvidenceRoomView = lazy(() => import('@/views/EvidenceRoomView').then((module) => ({ default: module.EvidenceRoomView })));
+const GhostRecoverView = lazy(() => import('@/views/GhostRecoverView').then((module) => ({ default: module.GhostRecoverView })));
+const InvestigationsView = lazy(() => import('@/views/InvestigationsView').then((module) => ({ default: module.InvestigationsView })));
+const EvidenceUploadView = lazy(() => import('@/views/EvidenceUploadView').then((module) => ({ default: module.EvidenceUploadView })));
+const BatchInvestigationView = lazy(() => import('@/views/BatchInvestigationView').then((module) => ({ default: module.BatchInvestigationView })));
+const CaseRelationshipView = lazy(() => import('@/views/CaseRelationshipView').then((module) => ({ default: module.CaseRelationshipView })));
+const ImageForensicsView = lazy(() => import('@/views/ImageForensicsView').then((module) => ({ default: module.ImageForensicsView })));
+const VideoForensicsView = lazy(() => import('@/views/VideoForensicsView').then((module) => ({ default: module.VideoForensicsView })));
+const LipSyncInvestigatorView = lazy(() => import('@/views/LipSyncInvestigatorView').then((module) => ({ default: module.LipSyncInvestigatorView })));
+const AudioForensicsView = lazy(() => import('@/views/AudioForensicsView').then((module) => ({ default: module.AudioForensicsView })));
+const DeepfakeDetectorView = lazy(() => import('@/views/DeepfakeDetectorView').then((module) => ({ default: module.DeepfakeDetectorView })));
+const MediaComparisonView = lazy(() => import('@/views/MediaComparisonView').then((module) => ({ default: module.MediaComparisonView })));
+const ProvenanceTimelineView = lazy(() => import('@/views/ProvenanceTimelineView').then((module) => ({ default: module.ProvenanceTimelineView })));
+const CertificatesView = lazy(() => import('@/views/CertificatesView').then((module) => ({ default: module.CertificatesView })));
+const FindingsView = lazy(() => import('@/views/FindingsView').then((module) => ({ default: module.FindingsView })));
+const ReportsView = lazy(() => import('@/views/ReportsView').then((module) => ({ default: module.ReportsView })));
+const HistoryRoomView = lazy(() => import('@/views/HistoryRoomView').then((module) => ({ default: module.HistoryRoomView })));
+const PrivacySharingView = lazy(() => import('@/views/PrivacySharingView').then((module) => ({ default: module.PrivacySharingView })));
+const SettingsView = lazy(() => import('@/views/SettingsView').then((module) => ({ default: module.SettingsView })));
+const ForensicServicesView = lazy(() => import('@/views/ForensicServicesView').then((module) => ({ default: module.ForensicServicesView })));
+const AIOriginAssessmentView = lazy(() => import('@/views/AIOriginAssessmentView').then((module) => ({ default: module.AIOriginAssessmentView })));
+const SignatureCompareView = lazy(() => import('@/views/SignatureCompareView').then((module) => ({ default: module.SignatureCompareView })));
+const PhotoToVideoMatchView = lazy(() => import('@/views/PhotoToVideoMatchView').then((module) => ({ default: module.PhotoToVideoMatchView })));
+const BackendProcessingView = lazy(() => import('@/views/BackendProcessingView').then((module) => ({ default: module.BackendProcessingView })));
+const AIModelStatusView = lazy(() => import('@/views/AIModelStatusView').then((module) => ({ default: module.AIModelStatusView })));
+const MediaOriginIntelligenceView = lazy(() => import('@/views/MediaOriginIntelligenceView').then((module) => ({ default: module.MediaOriginIntelligenceView })));
+const InformationView = lazy(() => import('@/views/InformationView').then((module) => ({ default: module.InformationView })));
+const DocumentForensicsView = lazy(() => import('@/views/DocumentForensicsView').then((module) => ({ default: module.DocumentForensicsView })));
+const ScreenshotDetectorView = lazy(() => import('@/views/ScreenshotDetectorView').then((module) => ({ default: module.ScreenshotDetectorView })));
+const EmailVerifierView = lazy(() => import('@/views/EmailVerifierView').then((module) => ({ default: module.EmailVerifierView })));
+const SteganographyDetectorView = lazy(() => import('@/views/SteganographyDetectorView').then((module) => ({ default: module.SteganographyDetectorView })));
+const GpsImageTrackerView = lazy(() => import('@/views/GpsImageTracker').then((module) => ({ default: module.GpsImageTracker })));
+
+function PageLoading() {
+  return (
+    <div className="flex min-h-[40vh] items-center justify-center px-6 text-sm text-slate-400" role="status" aria-live="polite">
+      Loading workspace…
+    </div>
+  );
+}
+
+const AUTH_PROFILE_CHECK_TIMEOUT_MS = 8_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timeout);
+        reject(error);
+      },
+    );
+  });
+}
 
 const TAB_PATHS: Record<NavTab, string> = {
   landing: '/',
@@ -104,12 +138,15 @@ const TAB_PATHS: Record<NavTab, string> = {
   dashboard: '/workspaces',
   admin: '/workspaces/admin',
   evidence_room: '/workspaces/evidence-room',
+  ghost_recover: '/workspaces/evidence-room/ghost-recover',
   investigations: '/workspaces/admin/cases',
   upload: '/workspaces/lab',
   screenshot_detector: '/workspaces/lab/screenshot-detector',
   email_verifier: '/workspaces/lab/email-verifier',
   document_forensics: '/workspaces/lab/document-forensics',
   image_forensics: '/workspaces/lab/image-forensics',
+  image_trace: '/workspaces/lab/image-trace',
+  gps_image_tracker: '/workspaces/lab/gps-image-tracker',
   ai_origin: '/workspaces/lab/ai-origin',
   video_forensics: '/workspaces/lab/video-forensics',
   lip_sync: '/workspaces/lab/lip-sync',
@@ -119,7 +156,7 @@ const TAB_PATHS: Record<NavTab, string> = {
   audio_forensics: '/workspaces/lab/audio-forensics',
   metadata_inspector: '/workspaces/lab/metadata',
   origin_intelligence: '/workspaces/lab/origin-intelligence',
-  ela_laboratory: '/workspaces/lab/ela',
+  steganography_detector: '/workspaces/lab/steganography-detector',
   comparison: '/workspaces/lab/media-comparison',
   backend_processing: '/workspaces/admin/backend-processing',
   ai_model_status: '/workspaces/admin/ai-status',
@@ -200,11 +237,19 @@ export default function App() {
   const hasDemoData = false;
 
   const refreshAuthenticatedProfile = useCallback(async () => {
-    const authUser = await getAuthUser();
+    const authUser = await withTimeout(
+      getAuthUser(),
+      AUTH_PROFILE_CHECK_TIMEOUT_MS,
+      'Supabase administrator verification timed out. Check your connection and try again.',
+    );
     if (!authUser) {
       throw new Error('No Supabase user is signed in. Sign in with the account whose profile was updated.');
     }
-    const profile = await loadProfile(authUser.id);
+    const profile = await withTimeout(
+      loadProfile(authUser.id),
+      AUTH_PROFILE_CHECK_TIMEOUT_MS,
+      'Supabase profile verification timed out. Check your connection and try again.',
+    );
     if (!profile) {
       throw new Error(`Could not load the Supabase profile for ${authUser.email || 'the signed-in account'}.`);
     }
@@ -278,7 +323,11 @@ export default function App() {
 
     const applySession = async (authUserId: string, revision: number) => {
       try {
-        const profile = await loadProfile(authUserId);
+        const profile = await withTimeout(
+          loadProfile(authUserId),
+          AUTH_PROFILE_CHECK_TIMEOUT_MS,
+          'Supabase profile verification timed out. Check your connection and try again.',
+        );
         if (disposed || revision !== authRevision) return;
         if (profile) {
           setUser(profile);
@@ -293,25 +342,35 @@ export default function App() {
         console.error('[Auth] Could not load Supabase session profile:', error);
         setIsAdministratorVerified(false);
         setIsAuthProfileLoaded(true);
+        setAdminAccessMessage(error instanceof Error ? error.message : 'Could not verify Supabase administrator access.');
       }
     };
 
     const unsub = onAuthStateChange((event, session) => {
+      if (event !== 'SIGNED_IN' && event !== 'SIGNED_OUT' && event !== 'INITIAL_SESSION') return;
       const revision = ++authRevision;
-      if (event === 'SIGNED_IN' && session?.user) {
+      if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session?.user) {
+        setAdminAccessMessage('');
         setIsAuthProfileLoaded(false);
         queueMicrotask(() => {
           void applySession(session.user.id, revision);
         });
-      } else if (event === 'SIGNED_OUT') {
+      } else if (event === 'SIGNED_OUT' || event === 'INITIAL_SESSION') {
         setIsAdministratorVerified(false);
         setIsAuthProfileLoaded(true);
-        refreshState();
+        if (event === 'SIGNED_OUT') {
+          setAdminAccessMessage('');
+          refreshState();
+        }
       }
     });
 
     const initialRevision = authRevision;
-    getAuthUser()
+    withTimeout(
+      getAuthUser(),
+      AUTH_PROFILE_CHECK_TIMEOUT_MS,
+      'Supabase administrator verification timed out. Check your connection and try again.',
+    )
       .then((authUser) => {
         if (disposed || initialRevision !== authRevision) return;
         if (!authUser) {
@@ -326,6 +385,7 @@ export default function App() {
         console.error('[Auth] Could not initialize Supabase profile:', error);
         setIsAdministratorVerified(false);
         setIsAuthProfileLoaded(true);
+        setAdminAccessMessage(error instanceof Error ? error.message : 'Could not verify Supabase administrator access.');
       });
 
     let lastVisibilityRefreshAt = 0;
@@ -455,7 +515,8 @@ export default function App() {
   const handleAddEvidence = async (
     itemData: Omit<EvidenceItem, 'id' | 'createdAt'>,
     file?: File | Blob,
-    hashesPromise?: Promise<{ sha256: string; md5: string }>
+    hashesPromise?: Promise<{ sha256: string; md5: string }>,
+    onUploadProgress?: (uploadedBytes: number, totalBytes: number) => void,
   ): Promise<EvidenceItem> => {
     if (!file) {
       throw new Error('The original evidence file is required for database upload.');
@@ -473,7 +534,7 @@ export default function App() {
     const savedItem = await syncAddEvidenceItem({
       ...itemData,
       investigationId: savedInvestigation.id,
-    }, file, hashesPromise ?? calculateEvidenceHashes(file));
+    }, file, hashesPromise ?? calculateEvidenceHashes(file), onUploadProgress);
     const newItem = addEvidenceItem({
       ...itemData,
       investigationId: savedItem.investigationId,
@@ -492,6 +553,17 @@ export default function App() {
     const updatedItem = updateEvidenceThumbnail(id, thumbnailUrl);
     if (!updatedItem) {
       throw new Error('Video preview was saved, but its evidence record is not available locally. Reload the case.');
+    }
+    refreshState();
+    if (selectedEvidence?.id === id) setSelectedEvidence(updatedItem);
+    return updatedItem;
+  };
+
+  const handleUpdateEvidenceMetadata = async (id: string, metadata: EvidenceMetadata): Promise<EvidenceItem> => {
+    await syncUpdateEvidenceMetadata(id, metadata);
+    const updatedItem = updateEvidenceItem(id, { metadata });
+    if (!updatedItem) {
+      throw new Error('Evidence metadata was saved, but its record is not available locally. Reload the case.');
     }
     refreshState();
     if (selectedEvidence?.id === id) setSelectedEvidence(updatedItem);
@@ -568,20 +640,22 @@ export default function App() {
   if (currentTab === 'landing') {
     return (
       <>
-        <LandingView
-          onStartAnalysis={() => setCurrentTab('workspaces')}
-          onOpenInformation={() => setCurrentTab('information')}
-          isAdministrator={isAdministratorVerified}
-          onOpenDestination={(section) => {
-            const destinations: Record<PortalSection, NavTab> = {
-              lab: 'upload',
-              admin: 'admin',
-              evidence_room: 'evidence_room',
-              history_room: 'history_room',
-            };
-            setCurrentTab(destinations[section]);
-          }}
-        />
+        <Suspense fallback={<PageLoading />}>
+          <LandingView
+            onStartAnalysis={() => setCurrentTab('workspaces')}
+            onOpenInformation={() => setCurrentTab('information')}
+            isAdministrator={isAdministratorVerified}
+            onOpenDestination={(section) => {
+              const destinations: Record<PortalSection, NavTab> = {
+                lab: 'upload',
+                admin: 'admin',
+                evidence_room: 'evidence_room',
+                history_room: 'history_room',
+              };
+              setCurrentTab(destinations[section]);
+            }}
+          />
+        </Suspense>
         {authModal}
         {commandPalette}
       </>
@@ -591,11 +665,13 @@ export default function App() {
   if (currentTab === 'information') {
     return (
       <>
-        <InformationView
-          onHome={() => setCurrentTab('landing')}
-          onOpenWorkspace={() => setCurrentTab('workspaces')}
-          onOpenPrivacy={() => setCurrentTab('privacy')}
-        />
+        <Suspense fallback={<PageLoading />}>
+          <InformationView
+            onHome={() => setCurrentTab('landing')}
+            onOpenWorkspace={() => setCurrentTab('workspaces')}
+            onOpenPrivacy={() => setCurrentTab('privacy')}
+          />
+        </Suspense>
         {commandPalette}
       </>
     );
@@ -604,23 +680,25 @@ export default function App() {
   if (currentTab === 'workspaces' || currentTab === 'dashboard') {
     return (
       <>
-        <MainPortalView
-          userRole={user.role}
-          onRefreshProfile={handleRefreshProfileAccess}
-          onSignInToSupabase={() => {
-            setAuthInitialTab('signin');
-            setIsAuthModalOpen(true);
-          }}
-          onSelectSection={(section: PortalSection) => {
-            const destinations: Record<PortalSection, NavTab> = {
-              lab: 'upload',
-              admin: 'admin',
-              evidence_room: 'evidence_room',
-              history_room: 'history_room',
-            };
-            setCurrentTab(destinations[section]);
-          }}
-        />
+        <Suspense fallback={<PageLoading />}>
+          <MainPortalView
+            isAdministrator={isAdministratorVerified}
+            onRefreshProfile={handleRefreshProfileAccess}
+            onSignInToSupabase={() => {
+              setAuthInitialTab('signin');
+              setIsAuthModalOpen(true);
+            }}
+            onSelectSection={(section: PortalSection) => {
+              const destinations: Record<PortalSection, NavTab> = {
+                lab: 'upload',
+                admin: 'admin',
+                evidence_room: 'evidence_room',
+                history_room: 'history_room',
+              };
+              setCurrentTab(destinations[section]);
+            }}
+          />
+        </Suspense>
         {authModal}
       </>
     );
@@ -648,6 +726,7 @@ export default function App() {
           <p className="mt-2 text-xs text-slate-400">
             Signed-in profile: {user.email || 'none'} · Current app role: {user.role}
           </p>
+          {adminAccessMessage && <p role="status" className="mt-4 text-sm text-amber-200">{adminAccessMessage}</p>}
           <div className="mt-6 flex flex-wrap gap-3">
             <button
               type="button"
@@ -722,8 +801,9 @@ export default function App() {
         />
 
         {/* Dynamic Viewport Container */}
-        <main className="flex-1 overflow-y-auto bg-transparent">
-          {hasDemoData && (
+        <Suspense fallback={<PageLoading />}>
+          <main className="flex-1 overflow-y-auto bg-transparent">
+            {hasDemoData && (
             <div role="note" className="m-4 border border-amber-700/70 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
               <strong className="font-semibold">DEMO DATA:</strong> Seeded cases, findings, hashes, and certificates are illustrative, not examination results. Remove them in Settings before adding real case data.
             </div>
@@ -764,6 +844,14 @@ export default function App() {
             />
           )}
 
+          {currentTab === 'ghost_recover' && (
+            <GhostRecoverView
+              investigations={investigations}
+              currentCase={currentCase}
+              user={user}
+            />
+          )}
+
           {currentTab === 'investigations' && (
             <InvestigationsView
               investigations={investigations}
@@ -785,6 +873,7 @@ export default function App() {
               currentCase={labCurrentCase}
               onAddEvidence={handleAddEvidence}
               onUpdateEvidenceThumbnail={handleUpdateEvidenceThumbnail}
+              onUpdateEvidenceMetadata={handleUpdateEvidenceMetadata}
               onGoToExamine={(item) => {
                 setSelectedEvidence(item);
                 if (item.mediaType === 'image') setCurrentTab('image_forensics');
@@ -874,6 +963,16 @@ export default function App() {
             />
           )}
 
+          {currentTab === 'image_trace' && (
+            <iframe
+              title="Image Trace"
+              src="/image-trace.html"
+              className="block h-[calc(100vh-4rem)] min-h-[640px] w-full border-0 bg-slate-950"
+            />
+          )}
+
+          {currentTab === 'gps_image_tracker' && <GpsImageTrackerView />}
+
           {currentTab === 'video_forensics' && (
             <VideoForensicsView
               evidenceList={labEvidence}
@@ -928,15 +1027,6 @@ export default function App() {
             />
           )}
 
-          {currentTab === 'ela_laboratory' && (
-            <ImageForensicsView
-              evidenceList={labEvidence}
-              selectedItem={labSelectedEvidence}
-              onSelectEvidence={setSelectedEvidence}
-              onAddFinding={handleAddFinding}
-            />
-          )}
-
           {currentTab === 'metadata_inspector' && (
             <ImageForensicsView
               evidenceList={labEvidence}
@@ -954,6 +1044,9 @@ export default function App() {
               onAddProvenance={handleAddProvenance}
               onAddEvidence={handleAddEvidence}
             />
+          )}
+          {currentTab === 'steganography_detector' && (
+            <SteganographyDetectorView />
           )}
 
           {currentTab === 'signature_compare' && (
@@ -974,7 +1067,11 @@ export default function App() {
           )}
 
           {currentTab === 'comparison' && (
-            <MediaComparisonView evidenceList={labEvidence} />
+            <MediaComparisonView
+              evidenceList={labEvidence}
+              caseId={labCurrentCase?.caseNumber}
+              investigationId={labCurrentCase?.id}
+            />
           )}
 
           {currentTab === 'chain_of_custody' && (
@@ -1087,8 +1184,9 @@ export default function App() {
             />
           )}
 
-          {currentTab === 'services' && <ForensicServicesView />}
-        </main>
+            {currentTab === 'services' && <ForensicServicesView />}
+          </main>
+        </Suspense>
       </div>
 
       {authModal}

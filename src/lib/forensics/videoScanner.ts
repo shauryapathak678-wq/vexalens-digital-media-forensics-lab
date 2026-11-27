@@ -104,9 +104,9 @@ export async function scanVideoDeepfakeForensics(
     const timeout = setTimeout(() => {
       if (!isFinished) {
         cleanup();
-        reject(new Error('Forensic video scanning timed out after 30 seconds.'));
+        reject(new Error('Forensic video scanning timed out after 60 seconds.'));
       }
-    }, 30000);
+    }, 60000);
 
     video.onerror = () => {
       if (isFinished) return;
@@ -158,21 +158,23 @@ export async function scanVideoDeepfakeForensics(
 
         for (let i = 0; i < targetTimestamps.length; i++) {
           const tSec = targetTimestamps[i];
-          video.currentTime = tSec;
-
-          await new Promise<void>((res) => {
-            let seekTimer: any = null;
+          await new Promise<void>((res, rej) => {
+            if (Math.abs(video.currentTime - tSec) < 0.001 && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+              res();
+              return;
+            }
+            let seekTimer: ReturnType<typeof setTimeout>;
             const onSeeked = () => {
-              if (seekTimer) clearTimeout(seekTimer);
+              clearTimeout(seekTimer);
               video.removeEventListener('seeked', onSeeked);
               res();
             };
-            // 4s timeout fallback in case seeked doesn't fire
+            video.addEventListener('seeked', onSeeked);
             seekTimer = setTimeout(() => {
               video.removeEventListener('seeked', onSeeked);
-              res();
-            }, 4000);
-            video.addEventListener('seeked', onSeeked);
+              rej(new Error(`Timed out seeking to video frame at ${tSec.toFixed(2)} seconds.`));
+            }, 5000);
+            video.currentTime = tSec;
           });
 
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);

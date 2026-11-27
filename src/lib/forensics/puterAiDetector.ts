@@ -20,6 +20,13 @@ export interface PuterRequestUsage {
   costMicrocents?: number;
 }
 
+export interface PuterTokenProgress {
+  estimatedOutputTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  isExact: boolean;
+}
+
 export interface PuterVisualAssessmentResult {
   investigationId: string;
   evidenceId: string;
@@ -176,6 +183,15 @@ function sumNumericValues(value: unknown, key: 'count' | 'total'): number | unde
     .map((entry) => firstNumber(asRecord(entry)?.[key]))
     .filter((entry): entry is number => entry !== undefined);
   return values.length ? values.reduce((total, entry) => total + entry, 0) : undefined;
+}
+
+export function formatPuterMicrocents(amount: number): string {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 4,
+    maximumFractionDigits: 8,
+  }).format(amount / 100_000_000);
 }
 
 function getImageInputSupport(model: PuterModel): PuterImageInputSupport {
@@ -410,6 +426,61 @@ function extractUsage(response: unknown): PuterRequestUsage {
   };
 }
 
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return value !== null &&
+    typeof value === 'object' &&
+    typeof (value as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function';
+}
+
+function estimateOutputTokens(text: string): number {
+  // Puter emits exact token totals only at the end; use a clearly labeled character-based estimate while streaming.
+  return Math.ceil(text.length / 4);
+}
+
+async function collectPuterResponse(
+  response: unknown,
+  onTokenProgress?: (progress: PuterTokenProgress) => void,
+): Promise<{ text: string; usage: PuterRequestUsage; metadata: Record<string, unknown> | null }> {
+  if (!isAsyncIterable(response)) {
+    const text = extractText(response);
+    const usage = extractUsage(response);
+    onTokenProgress?.({
+      estimatedOutputTokens: estimateOutputTokens(text),
+      ...usage,
+      isExact: usage.inputTokens !== undefined || usage.outputTokens !== undefined,
+    });
+    return { text, usage, metadata: asRecord(response) };
+  }
+
+  let text = '';
+  let usage: PuterRequestUsage = {};
+  for await (const chunk of response) {
+    const item = asRecord(chunk);
+    if (item?.type === 'error') {
+      const code = typeof item.code === 'string' ? item.code : 'Puter stream error';
+      const message = typeof item.message === 'string' ? item.message : 'The Puter stream failed.';
+      throw new Error(`${code}: ${message}`);
+    }
+
+    if (item?.type === 'text' && typeof item.text === 'string') {
+      text += item.text;
+      onTokenProgress?.({
+        estimatedOutputTokens: estimateOutputTokens(text),
+        isExact: false,
+      });
+    } else if (item?.type === 'usage') {
+      usage = extractUsage(chunk);
+      onTokenProgress?.({
+        estimatedOutputTokens: estimateOutputTokens(text),
+        ...usage,
+        isExact: usage.inputTokens !== undefined || usage.outputTokens !== undefined,
+      });
+    }
+  }
+
+  return { text, usage, metadata: null };
+}
+
 export function formatPuterError(error: unknown): string {
   const value = asRecord(error);
   const code = String(value?.code || value?.error || '');
@@ -422,8 +493,8 @@ export function formatPuterError(error: unknown): string {
   if (/auth_window_closed/.test(detail)) return 'Puter sign-in was cancelled. Connect your account to continue.';
   if (/unsupported_origin/.test(detail)) return 'Open VexaLens from its local web address or deployed site before connecting Puter.';
   if (/sign-in did not complete/.test(detail)) return 'Puter sign-in did not complete. Please try again.';
-  if (/insufficient|not.?enough.?fund|allowance.*(exhaust|used)|monthly.*limit/.test(detail)) {
-    return 'Your Puter monthly allowance may have been used. Check your Puter usage dashboard.';
+  if (/low.?balance|insufficient|not.{0,12}enough.{0,12}fund|allowance.*(exhaust|used)|monthly.*limit/.test(detail)) {
+    return 'Puter reports that this account has insufficient balance for the selected request. Switch to an account with usable Puter funds or choose a model the account can run; VexaLens cannot add Puter funds.';
   }
   if (/auth|sign.?in|unauthorized|not_authenticated/.test(detail)) {
     return 'Please connect your Puter account to continue.';
@@ -453,6 +524,7 @@ export async function analyzeWithPuterAI(
   selectedModel: PuterModelOption,
   expectedSha256?: string,
   signal?: AbortSignal,
+  onTokenProgress?: (progress: PuterTokenProgress) => void,
 ): Promise<PuterVisualAssessmentResult> {
   const puter = getPuter();
   if (!puter?.ai?.chat) throw new Error('Puter AI is unavailable. Check the connection to js.puter.com and reload the app.');
@@ -465,21 +537,23 @@ export async function analyzeWithPuterAI(
     throw new Error('The original image SHA-256 does not match the evidence record. No AI request was sent.');
   }
 
-  let response: unknown;
+  let response: { text: string; usage: PuterRequestUsage; metadata: Record<string, unknown> | null };
   try {
-    response = await puter.ai.chat(IMAGE_MODEL_PROMPT, file, {
+    const rawResponse = await puter.ai.chat(IMAGE_MODEL_PROMPT, file, {
       model: selectedModel.modelId,
       fallback: false,
       max_tokens: 1200,
       temperature: 0.2,
       signal,
+      stream: true,
     });
+    response = await collectPuterResponse(rawResponse, onTokenProgress);
   } catch (error) {
     throw new Error(formatPuterError(error));
   }
 
-  const parsed = parseAssessment(extractText(response));
-  const responseRecord = asRecord(response);
+  const parsed = parseAssessment(response.text);
+  const responseRecord = response.metadata;
   const returnedModel = typeof responseRecord?.model === 'string' ? responseRecord.model : selectedModel.modelId;
   const returnedProvider = typeof responseRecord?.provider === 'string' ? responseRecord.provider : selectedModel.provider;
   return {
@@ -495,7 +569,7 @@ export async function analyzeWithPuterAI(
     modelName: selectedModel.name,
     modelVersion: returnedModel,
     provider: returnedProvider,
-    usage: extractUsage(response),
+    usage: response.usage,
     timestamp: new Date().toISOString(),
     processingStatus: 'completed',
     limitations: LIMITATIONS,

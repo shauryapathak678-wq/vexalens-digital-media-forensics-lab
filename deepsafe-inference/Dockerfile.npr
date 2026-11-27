@@ -29,14 +29,16 @@ RUN pip install --no-cache-dir -r /app/model/requirements.txt
 
 WORKDIR /app/model
 
-RUN git clone https://github.com/chuangchuangtan/NPR-DeepfakeDetection.git npr_deepfakedetection && \
+RUN git init npr_deepfakedetection && \
+    git -C npr_deepfakedetection remote add origin https://github.com/chuangchuangtan/NPR-DeepfakeDetection.git && \
+    git -C npr_deepfakedetection fetch --depth 1 origin 781ced3f7ca2cdc69ec9dd4ef27e8d0b3c07752a && \
+    git -C npr_deepfakedetection checkout --detach FETCH_HEAD && \
     mkdir -p npr_deepfakedetection/weights && \
-    (wget -O npr_deepfakedetection/weights/NPR.pth \
-    https://huggingface.co/siddharthksah/DeepSafe-weights/resolve/main/npr_deepfakedetection/NPR.pth \
-    || wget -O npr_deepfakedetection/weights/NPR.pth \
-    https://github.com/chuangchuangtan/NPR-DeepfakeDetection/raw/main/model_epoch_last_3090.pth)
+    cp npr_deepfakedetection/model_epoch_last_3090.pth npr_deepfakedetection/weights/NPR.pth && \
+    echo "b67a91555ce786a6d0463ff0cb2b0b874d1c3f971b0e3febd2ae5618a80f7e8a  npr_deepfakedetection/weights/NPR.pth" | sha256sum -c -
 
-RUN sed -i 's/PRELOAD_MODEL: "false"/PRELOAD_MODEL: "true"/; s/MODEL_TIMEOUT: "600"/MODEL_TIMEOUT: "0"/' /app/model/model.yaml
+RUN sed -i 's/version: "1.0.0"/version: "1.1.0"/; s/PRELOAD_MODEL: "false"/PRELOAD_MODEL: "true"/; s/MODEL_TIMEOUT: "600"/MODEL_TIMEOUT: "0"/' /app/model/model.yaml
+COPY npr_detector.py /app/model/detector.py
 
 ENV MODEL_PORT=5001 \
     USE_GPU=false \

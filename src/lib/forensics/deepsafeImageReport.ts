@@ -1,5 +1,5 @@
 import { jsPDF } from 'jspdf';
-import type { DeepSafeImageAnalysis } from './deepsafeImageDetector';
+import { formatDeepSafeScore, type DeepSafeImageAnalysis } from './deepsafeImageDetector';
 
 export function downloadDeepSafeImageReport(analysis: DeepSafeImageAnalysis): void {
   const document = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
@@ -36,9 +36,9 @@ export function downloadDeepSafeImageReport(analysis: DeepSafeImageAnalysis): vo
   addText(`Analyzed: ${new Date(analysis.analyzed_at).toLocaleString()}`);
   addText(`Processing status: ${analysis.processing_status}`);
   addText(`Fusion: ${analysis.ensemble.method}`);
-  addText(
-    `Fake-class votes: ${analysis.ensemble.fake_votes}/${analysis.ensemble.total_votes}. This is a vote count, not a confidence score.`,
-  );
+  addText(analysis.analysis_version === '1.1.0'
+    ? 'No validated aggregate verdict or decision threshold is applied.'
+    : 'Legacy result: the earlier thresholded voting workflow was used; this is not a validated forensic verdict.');
 
   addText('Observations', 11, 5, true);
   analysis.ensemble.observations.forEach((observation) => addText(`- ${observation}`));
@@ -46,8 +46,8 @@ export function downloadDeepSafeImageReport(analysis: DeepSafeImageAnalysis): vo
   addText('Individual model results', 11, 5, true);
   Object.values(analysis.models).forEach((model) => {
     addText(`${model.model_name} (${model.model_version}) — ${model.status}`, 10, 4.5, true);
-    addText(`Raw sigmoid fake-class score: ${model.score === null ? 'Not available' : model.score.toFixed(6)}`);
-    addText(`Classification: ${model.classification || 'Not available'}; threshold: ${model.threshold}`);
+    addText(`Uncalibrated sigmoid fake-class score: ${model.score === null ? 'Not available' : formatDeepSafeScore(model.score)}`);
+    addText(`Raw model logit: ${model.raw_logit?.toFixed(6) ?? 'Not reported'}`);
     addText(`Score meaning: ${model.score_meaning}`);
     if (model.error) addText(`Error: ${model.error}`);
     addText(`Raw output: ${JSON.stringify(model.raw_output)}`);
