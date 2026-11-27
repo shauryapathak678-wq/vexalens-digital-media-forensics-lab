@@ -11,7 +11,7 @@ import httpx
 from PicImageSearch import BaiDu, Bing, Google, Network, Tineye, Yandex
 from PicImageSearch.exceptions import ParsingError
 
-ENGINE_TIMEOUT_SECONDS = 10.0
+ENGINE_TIMEOUT_SECONDS = 30.0
 MAX_ENGINE_RESULTS = 50
 
 SUPPORTED_ENGINES = ("google", "yandex", "bing", "tineye", "baidu")

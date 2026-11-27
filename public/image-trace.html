@@ -296,7 +296,7 @@
       table.append(el('tr', null, el('th', { text:k }), td));
     });
   }
-  const status = (sel, msg, cls) => { const s = $(sel); s.textContent = msg; s.style.color = cls === 'bad' ? 'var(--bad)' : cls === 'good' ? 'var(--good)' : 'var(--muted)'; };
+  const status = (sel, msg, cls) => { const s = $(sel); s.textContent = msg; s.style.color = cls === 'bad' ? 'var(--bad)' : cls === 'good' ? 'var(--good)' : cls === 'warn' ? 'var(--warn)' : 'var(--muted)'; };
 
   /* ---------- upload ---------- */
   const drop = $('#it-drop'), input = $('#it-file');
@@ -573,9 +573,12 @@
           state.engineDetails = data.engine_details || {};
           const searchedStatuses = TRACE_ENGINES.map(([engine]) => state.engineStatuses[engine]);
           const hasSuccessfulNoMatches = searchedStatuses.includes('no_matches');
-          const allFailed = searchedStatuses.length > 0 && searchedStatuses.every(value => value === 'failed' || value === 'blocked');
+          const failedCount = searchedStatuses.filter(value => value === 'failed' || value === 'blocked').length;
+          const successfulCount = searchedStatuses.filter(value => value === 'matches_found' || value === 'no_matches').length;
+          const hasProviderFailures = failedCount > 0;
+          const allFailed = searchedStatuses.length > 0 && failedCount === searchedStatuses.length;
           state.deepSearchAvailable = !deepSearch && hasSuccessfulNoMatches;
-          state.retryAvailable = allFailed;
+          state.retryAvailable = hasProviderFailures;
           renderEngineStatuses();
           updatePlatformFilter();
           renderResults();
@@ -595,14 +598,17 @@
           console.info('[Image Trace timing] ' + JSON.stringify(timing));
           const firstLabel = firstResultMs === null ? 'No result arrived' : 'First result ' + (firstResultMs / 1000).toFixed(2) + ' s';
           const summary = (data.results || []).length
-            ? (data.results || []).length + ' result(s).'
+            ? (data.results || []).length + ' result(s).' + (hasProviderFailures ? ' ' + failedCount + ' engine(s) failed or were blocked; search coverage is incomplete.' : '')
             : allFailed
               ? 'Searches were blocked or failed. Review each engine status and retry later.'
+              : hasProviderFailures
+                ? 'No results found. ' + successfulCount + ' engine(s) completed; ' + failedCount + ' failed or were blocked, so search coverage is incomplete.'
               : hasSuccessfulNoMatches
                 ? 'No matches found for engines that completed successfully.'
                 : 'No results were returned; no engine reported a successful no-match search.';
-          status('#it-runstatus', summary + ' ' + firstLabel + '; total ' + (totalMs / 1000).toFixed(2) + ' s' + (data.cache_hit ? ' (cached).' : '.'), allFailed ? 'bad' : 'good');
-          status('#it-status', allFailed ? 'Image analysis complete, but automated search could not be completed.' : 'Image analysis and automated search complete.', allFailed ? 'bad' : 'good');
+          const completionStatus = allFailed ? 'bad' : hasProviderFailures ? 'warn' : 'good';
+          status('#it-runstatus', summary + ' ' + firstLabel + '; total ' + (totalMs / 1000).toFixed(2) + ' s' + (data.cache_hit ? ' (cached).' : '.'), completionStatus);
+          status('#it-status', allFailed ? 'Image analysis complete, but automated search could not be completed.' : hasProviderFailures ? 'Image analysis complete; some search engines failed or were blocked.' : 'Image analysis and automated search complete.', completionStatus);
         }
       });
     } catch (e) {
